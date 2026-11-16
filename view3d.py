@@ -13,6 +13,7 @@ import numpy as np
 import dem_reader
 import demtiles
 import peaks as peakdata
+import photo
 import render
 
 EARTH_R = 6371000.0
@@ -87,7 +88,7 @@ class Terrain:
 
 
 def build_terrain(tiles, lon, lat, radius_m, max_cells=6_000_000, mode=render.MODE_COLOR_SHADE,
-                  value_range=None):
+                  value_range=None, ground="段彩", ua=None):
     """視点のまわり radius_m の範囲で3D用のデータを作る"""
     dlat = radius_m / 110940.0
     dlon = radius_m / (111320.0 * math.cos(math.radians(lat)))
@@ -95,8 +96,14 @@ def build_terrain(tiles, lon, lat, radius_m, max_cells=6_000_000, mode=render.MO
     mosaic = dem_reader.build_mosaic(tiles, max_cells=max_cells, bbox=bbox)
     vr = value_range or render.elevation_range(mosaic.elev)
     rgba, _ = render.render(mosaic, mode, 1.0, vr)
-    ter = Terrain(mosaic, rgba[..., :3])
+    colors = rgba[..., :3]
+    if ground != "段彩":                     # 航空写真・地図を貼る
+        cx, cy = mosaic.cell_size_m()
+        raw = photo.ground_colors(mosaic, ground, ua or "TOPOMIRU", colors)
+        colors = photo.shade(raw, render.hillshade(mosaic.elev, cx, cy))
+    ter = Terrain(mosaic, colors)
     ter.value_range = vr
+    ter.ground = ground
     ter.radius = radius_m
     return ter
 
@@ -535,6 +542,11 @@ class BirdWindow(QWidget):
         self.dist_box = QComboBox()
         self.dist_box.addItems(self.DISTS)
         self.haze_box = QCheckBox("霞")
+        self.ground_box = QComboBox()
+        self.ground_box.addItems(photo.GROUND_NAMES)
+        self.ground_box.setToolTip("地面に貼るもの（写真・地図はネットから取得します）")
+        self.ground = "段彩"
+        self._ground_dirty = False
         self.peak_box = QCheckBox("山名")
         self.peak_box.setChecked(True)
         self.peak_box.toggled.connect(lambda _on: (self.ensure_peaks(), self.redraw(full=True)))
@@ -545,7 +557,7 @@ class BirdWindow(QWidget):
         row = QHBoxLayout()
         for w in (QLabel("高度(地面から)"), self.alt, self.alt_label, QLabel("  画角"), self.fov_box,
                   QLabel("  高さの強調"), self.ex_box, QLabel("  見える距離"), self.dist_box,
-                  self.haze_box, self.peak_box):
+                  self.haze_box, self.peak_box, QLabel("  地面"), self.ground_box):
             row.addWidget(w)
         row.addStretch(1)
         row.addWidget(save)
@@ -564,6 +576,7 @@ class BirdWindow(QWidget):
         self.ex_box.currentIndexChanged.connect(self._controls_changed)
         self.dist_box.currentIndexChanged.connect(self._controls_changed)
         self.haze_box.toggled.connect(self._controls_changed)
+        self.ground_box.currentTextChanged.connect(self._ground_changed)
 
         self.full_timer = QTimer(self, singleShot=True, interval=160)
         self.full_timer.timeout.connect(lambda: self.redraw(full=True))
@@ -608,6 +621,12 @@ class BirdWindow(QWidget):
         self.ensure_near()
         self.changed(full=True)
 
+    def _ground_changed(self, name):
+        self.ground = name
+        self._ground_dirty = True
+        self.ensure_terrain()
+        self._update_credit()
+
     # ---------- カメラ操作 ----------
     def turn(self, dyaw, dpitch):
         self.cam.yaw = (self.cam.yaw + dyaw) % 360
@@ -648,7 +667,7 @@ class BirdWindow(QWidget):
         c = self.cam
         need = c.distance * 1.1
         t = self.terrain
-        if t is not None and not self.building:
+        if t is not None and not self.building and not self._ground_dirty:
             x, y = t.to_xy(c.lon, c.lat)
             margin = min(x, y, t.nx * t.cx - x, t.ny * t.cy - y)
             if margin >= need * 0.75 or getattr(t, "radius", 0) >= need * 1.6:
@@ -666,6 +685,8 @@ class BirdWindow(QWidget):
         gen = self.terrain_gen
         lon, lat, radius = c.lon, c.lat, need * 1.4
         tiles, ua = self.tiles, self.online_ua
+        ground = self.ground
+        self._ground_dirty = False
         if t is None:
             self.canvas.message = ("地形データを準備しています…（標高タイルを取得中）" if self.online_ua
                                    else "地形データを準備しています…")
@@ -674,7 +695,8 @@ class BirdWindow(QWidget):
         def job():
             try:
                 cell = 2 * radius / math.sqrt(6_000_000)
-                ter = build_terrain(gather_tiles(tiles, lon, lat, radius, cell, ua), lon, lat, radius)
+                ter = build_terrain(gather_tiles(tiles, lon, lat, radius, cell, ua), lon, lat, radius,
+                                    ground=ground, ua=ua)
                 ter.radius = radius
                 self._terrain_ready.emit(gen, ter)
             except Exception as e:
@@ -692,7 +714,8 @@ class BirdWindow(QWidget):
         else:
             self._fail_at = None
             colors_changed = (self.terrain is None
-                              or self.terrain.value_range != result.value_range)
+                              or self.terrain.value_range != result.value_range
+                              or getattr(self.terrain, "ground", None) != result.ground)
             self.terrain = result
             if colors_changed:          # 色の基準が変わったら近くのデータも作り直す
                 self.near = []
@@ -723,6 +746,7 @@ class BirdWindow(QWidget):
         lon, lat = c.lon, c.lat
         tiles, vr, coarse_r = self.tiles, self.terrain.value_range, self.terrain.radius
         ua = self.online_ua
+        ground = self.terrain.ground
 
         def job():
             try:
@@ -730,7 +754,8 @@ class BirdWindow(QWidget):
                 radii = fine_radii(tiles, lon, lat, coarse_r, online=bool(ua))
                 for r in reversed(radii):           # 広い段から作って、できた段から使う
                     src = gather_tiles(tiles, lon, lat, r, 2 * r / math.sqrt(FINE_CELLS), ua)
-                    fines.append(build_terrain(src, lon, lat, r, max_cells=FINE_CELLS, value_range=vr))
+                    fines.append(build_terrain(src, lon, lat, r, max_cells=FINE_CELLS, value_range=vr,
+                                               ground=ground, ua=ua))
                     self._near_ready.emit(gen, (list(fines), len(fines) == len(radii)))
                 if not radii:
                     self._near_ready.emit(gen, ([], True))
@@ -821,6 +846,8 @@ class BirdWindow(QWidget):
         parts = []
         if self.online_ua:
             parts.append(demtiles.CREDIT)
+        if getattr(self, "ground", "段彩") != "段彩":
+            parts.append(photo.CREDIT)
         if self.all_peaks():
             parts.append(self.peak_credit or peakdata.CREDIT)
         self.canvas.credit = "　".join(parts)
