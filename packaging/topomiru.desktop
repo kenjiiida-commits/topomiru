@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TOPOMIRU
+Name[ja]=TOPOMIRU 地図ビューア
+Comment=Elevation map viewer for GSI DEM data
+Comment[ja]=国土地理院の標高データを地図で見る
+Exec=topomiru %F
+Icon=topomiru
+Terminal=false
+Categories=Education;Science;Geography;
+StartupWMClass=topomiru

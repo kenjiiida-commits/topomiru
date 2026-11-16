@@ -1,0 +1,893 @@
+"""
+3D鳥瞰図。
+地形の上空にカメラを置き、画面の縦の列ごとに視線を奥へ伸ばして
+地面の高さと色を拾っていく方法(ハイトマップ描画)で景色を描く。
+すべて numpy で計算するので、特別なグラフィック部品は要らない。
+"""
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+import dem_reader
+import demtiles
+import peaks as peakdata
+import render
+
+EARTH_R = 6371000.0
+REFRACTION = 0.13          # 大気の屈折で地球の丸みが少し小さく見える分
+SKY_TOP = np.array([110, 160, 220], dtype=np.float32)
+SKY_HORIZON = np.array([215, 230, 245], dtype=np.float32)
+HAZE = np.array([200, 215, 232], dtype=np.float32)
+
+
+@dataclass
+class Camera:
+    lon: float
+    lat: float
+    yaw: float = 0.0          # 向き(北=0, 東=90 の方位角、度)
+    pitch: float = -10.0      # 見下ろす角度(度、下向きがマイナス)
+    agl: float = 300.0        # 地面からの高さ(m)
+    fov: float = 60.0         # 横の画角(度)
+    distance: float = 15000.0  # 見える距離(m)
+    exaggeration: float = 1.0
+    haze: bool = True
+
+
+class Terrain:
+    """3D表示用の標高と色。メートル単位の平面(東向きx・南向きy)で扱う"""
+
+    def __init__(self, mosaic, colors):
+        self.lon_w, self.lat_n = mosaic.lon_w, mosaic.lat_n
+        self.dlon, self.dlat = mosaic.dlon, mosaic.dlat
+        self.cx, self.cy = mosaic.cell_size_m()
+        self.mx = self.cx / self.dlon       # 経度1度あたりのm
+        self.my = self.cy / self.dlat
+        elev = np.nan_to_num(mosaic.elev, nan=0.0).astype(np.float32)
+        self.ny, self.nx = elev.shape
+        # 遠くは粗いデータを使う(ちらつき防止)。2倍ずつ粗くした段を作る
+        self.levels = [(elev, colors.astype(np.uint8))]
+        e, c = elev, colors.astype(np.float32)
+        while min(e.shape) > 16 and len(self.levels) < 8:
+            h, w = (e.shape[0] // 2) * 2, (e.shape[1] // 2) * 2
+            e = e[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+            c = c[:h, :w].reshape(h // 2, 2, w // 2, 2, 3).mean(axis=(1, 3))
+            self.levels.append((e.astype(np.float32), np.round(c).astype(np.uint8)))
+
+    def contains(self, lon, lat):
+        return (self.lon_w <= lon <= self.lon_w + self.nx * self.dlon
+                and self.lat_n - self.ny * self.dlat <= lat <= self.lat_n)
+
+    def to_xy(self, lon, lat):
+        return (lon - self.lon_w) * self.mx, (self.lat_n - lat) * self.my
+
+    def to_lonlat(self, x, y):
+        return self.lon_w + x / self.mx, self.lat_n - y / self.my
+
+    def max_height_near(self, lon, lat, radius_m):
+        """半径 radius_m の中で一番高い所の標高(山名の位置が少しずれていても山頂に合わせるため)"""
+        x, y = self.to_xy(lon, lat)
+        e = self.levels[0][0]
+        i, j = int(y / self.cy), int(x / self.cx)
+        ri = max(1, int(radius_m / self.cy))
+        rj = max(1, int(radius_m / self.cx))
+        if not (0 <= i < self.ny and 0 <= j < self.nx):
+            return None
+        win = e[max(0, i - ri):i + ri + 1, max(0, j - rj):j + rj + 1]
+        return float(win.max()) if win.size else None
+
+    def height_at(self, lon, lat):
+        x, y = self.to_xy(lon, lat)
+        e = self.levels[0][0]
+        i, j = int(y / self.cy), int(x / self.cx)
+        if 0 <= i < self.ny and 0 <= j < self.nx:
+            return float(e[i, j])
+        return 0.0
+
+
+def build_terrain(tiles, lon, lat, radius_m, max_cells=6_000_000, mode=render.MODE_COLOR_SHADE,
+                  value_range=None):
+    """視点のまわり radius_m の範囲で3D用のデータを作る"""
+    dlat = radius_m / 110940.0
+    dlon = radius_m / (111320.0 * math.cos(math.radians(lat)))
+    bbox = (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+    mosaic = dem_reader.build_mosaic(tiles, max_cells=max_cells, bbox=bbox)
+    vr = value_range or render.elevation_range(mosaic.elev)
+    rgba, _ = render.render(mosaic, mode, 1.0, vr)
+    ter = Terrain(mosaic, rgba[..., :3])
+    ter.value_range = vr
+    ter.radius = radius_m
+    return ter
+
+
+FINE_CELLS = 4_000_000        # 細かいデータ1段あたりのマス数(約2000×2000)
+
+
+def gather_tiles(tiles, lon, lat, radius_m, cell_m, online_ua):
+    """手元の標高データに、ネットの標高タイルを足す(online_ua が None なら足さない)"""
+    if not online_ua:
+        return tiles
+    dlat = radius_m / 110940.0
+    dlon = radius_m / (111320.0 * math.cos(math.radians(lat)))
+    bbox = (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+    try:
+        extra = demtiles.get_area(bbox, online_ua, cell_m=cell_m, with_5m=cell_m < 7.0, max_tiles=600)
+    except demtiles.NotAvailable:
+        extra = []
+    return extra + list(tiles)
+
+
+def fine_radii(tiles, lon, lat, coarse_radius, online=False):
+    """視点の近くに重ねる細かいデータの半径のリスト(細かい順)。
+    一番細かい段は元データの細かさ、そこから4倍ずつ広く粗くする。"""
+    probe = 0.01
+    near = dem_reader.tiles_in(tiles, (lon - probe, lat - probe, lon + probe, lat + probe))
+    if near:
+        t0 = min(near, key=lambda t: t.dlat * t.dlon)        # 一番細かいデータ
+        cy = t0.dlat * 110940.0                               # 元データの細かさ(m)
+        cx = t0.dlon * 111320.0 * math.cos(math.radians(lat))
+    elif online:
+        cx = cy = demtiles.pixel_size_m(15, lat)              # 標高タイルの5m(ズーム15)
+    else:
+        return []
+    # 元の細かさのまま FINE_CELLS に収まる半径
+    r = math.sqrt(FINE_CELLS * cx * cy) / 2 * 0.97
+    radii = []
+    while r < coarse_radius * 0.5 and len(radii) < 3:
+        radii.append(max(r, 300.0))
+        r *= 4
+    return radii
+
+
+def _sample(ter, level, X, Y, bilinear):
+    """地形 ter の粗さの段 level で、位置 (X, Y)[m](1次元の配列)の高さと色を拾う"""
+    e, c = ter.levels[level]
+    ny, nx = e.shape
+    ef = e.reshape(-1)
+    cf = c.reshape(-1, 3)
+    f = 2 ** level
+    u = X / (ter.cx * f)
+    v = Y / (ter.cy * f)
+    if bilinear:
+        u = np.clip(u - 0.5, 0, nx - 1.001)
+        v = np.clip(v - 0.5, 0, ny - 1.001)
+        j0 = u.astype(np.int64)
+        i0 = v.astype(np.int64)
+        fu = (u - j0).astype(np.float32)
+        fv = (v - i0).astype(np.float32)
+        k00 = i0 * nx + j0
+        k01 = k00 + (j0 < nx - 1)
+        k10 = k00 + nx * (i0 < ny - 1)
+        k11 = k10 + (j0 < nx - 1)
+        top = ef[k00] + (ef[k01] - ef[k00]) * fu
+        bot = ef[k10] + (ef[k11] - ef[k10]) * fu
+        h = top + (bot - top) * fv
+        c00, c01 = cf[k00].astype(np.float32), cf[k01].astype(np.float32)
+        c10, c11 = cf[k10].astype(np.float32), cf[k11].astype(np.float32)
+        fu3, fv3 = fu[:, None], fv[:, None]
+        ctop = c00 + (c01 - c00) * fu3
+        cbot = c10 + (c11 - c10) * fu3
+        col = ctop + (cbot - ctop) * fv3
+    else:
+        k = np.clip(v.astype(np.int64), 0, ny - 1) * nx + np.clip(u.astype(np.int64), 0, nx - 1)
+        h = ef[k]
+        col = cf[k].astype(np.float32)
+    return h, col
+
+
+def render_view(terrain, cam, width, height, steps=None, near=None, with_depth=False):
+    """カメラから見た景色を RGB(高さ×幅×3, uint8) で返す。
+    near に細かい地形のリストを渡すと、視点の近くはそれで描く。
+    with_depth=True なら、山名の表示に使う奥行きの情報も一緒に返す。"""
+    fines = near
+    W, H = int(width), int(height)
+    fov = math.radians(cam.fov)
+    focal = (W / 2) / math.tan(fov / 2)
+    horizon = H / 2 + math.tan(math.radians(cam.pitch)) * focal   # 下を向く(マイナス)と地平線が上がる
+
+    cxm, cym = terrain.to_xy(cam.lon, cam.lat)
+    ground = terrain.height_at(cam.lon, cam.lat)
+    ex = cam.exaggeration
+    cam_h = ground * ex + cam.agl
+
+    a = math.radians(cam.yaw)
+    fwd = np.array([math.sin(a), -math.cos(a)])        # (東, 南) 向きの成分
+    right = np.array([math.cos(a), math.sin(a)])
+
+    cell = min(terrain.cx, terrain.cy)
+    finest = min([cell] + [min(t.cx, t.cy) for t in (fines or [])])
+    znear = max(finest * 0.5, 0.5)
+    far = max(cam.distance, znear * 4)
+    D = steps or int(min(900, max(250, 220 * math.log(far / znear))))
+    z = znear * (far / znear) ** (np.arange(D, dtype=np.float64) / (D - 1))     # 奥行き(m)
+    t = (np.arange(W, dtype=np.float64) + 0.5 - W / 2) / focal               # 列ごとの横のずれ
+
+    X = cxm + fwd[0] * z[:, None] + right[0] * z[:, None] * t[None, :]
+    Y = cym + fwd[1] * z[:, None] + right[1] * z[:, None] * t[None, :]
+
+    # 細かいデータから順に、その場所を受け持つデータを1つ決めて高さと色を拾う
+    P = D * W
+    Xf, Yf = X.reshape(-1), Y.reshape(-1)
+    fp = np.repeat(z / focal, W)                     # 1ピクセルが地面で何mにあたるか
+    heights = np.full(P, -1e9, dtype=np.float32)
+    colors = np.zeros((P, 3), dtype=np.float32)
+    remaining = np.arange(P)
+    for ter in sorted(fines or [], key=lambda t: min(t.cx, t.cy)) + [terrain]:
+        if remaining.size == 0:
+            break
+        ox = (ter.lon_w - terrain.lon_w) * terrain.mx
+        oy = (terrain.lat_n - ter.lat_n) * terrain.my
+        x = Xf[remaining] - ox
+        y = Yf[remaining] - oy
+        inside = (x >= 0) & (x < ter.nx * ter.cx) & (y >= 0) & (y < ter.ny * ter.cy)
+        idx = remaining[inside]
+        x, y = x[inside], y[inside]
+        remaining = remaining[~inside]
+        tcell = min(ter.cx, ter.cy)
+        lvl = np.clip(np.floor(np.log2(np.maximum(fp[idx] / tcell, 1.0))),
+                      0, len(ter.levels) - 1).astype(np.int8)
+        for L in np.unique(lvl):
+            sel = lvl == L
+            # マスの間をなめらかにつなぐ(補間)。粗い段でも補間すると、もようのちらつきが消える
+            h, col = _sample(ter, int(L), x[sel], y[sel], bilinear=True)
+            heights[idx[sel]] = h
+            colors[idx[sel]] = col
+    heights = heights.reshape(D, W)
+    colors = colors.reshape(D, W, 3)
+
+    # 地球の丸み
+    drop = (z ** 2 / (2 * EARTH_R) * (1 - REFRACTION))[:, None]
+    ys = horizon - (heights * ex - drop - cam_h) / z[:, None] * focal
+    ys = np.where(heights < -1e8, np.inf, ys)
+
+    # 手前から奥へ: ある行の点は「その行より上まで届いた一番手前の地面」の色になる
+    m = np.minimum.accumulate(np.clip(ys, -1, H + 1), axis=0)
+    k = np.clip(np.ceil(m), 0, H).astype(np.int64)
+    A = np.zeros((H + 2, W), dtype=np.int32)
+    np.add.at(A, (k, np.broadcast_to(np.arange(W), k.shape)), 1)
+    B = np.cumsum(A[::-1], axis=0)[::-1]          # B[r] = k>=r の数
+    first = B[1:H + 1]                             # 行 r を描く奥行きの番号(D なら空)
+
+    # 霞
+    if cam.haze:
+        fog = 1 - np.exp(-z / (far * 0.55))
+        colors = colors * (1 - fog)[:, None, None] + HAZE * fog[:, None, None]
+
+    # 空
+    rows = np.arange(H, dtype=np.float32)[:, None]
+    sky_t = np.clip((horizon - rows) / max(H * 0.6, 1), 0, 1)
+    sky = SKY_HORIZON + (SKY_TOP - SKY_HORIZON) * sky_t[..., None]
+    sky = np.broadcast_to(sky, (H, W, 3))
+
+    is_sky = first >= D
+    idx = np.minimum(first, D - 1)
+    img = colors[idx, np.arange(W)[None, :]]
+    img = np.where(is_sky[..., None], sky, img)
+    img = np.ascontiguousarray(np.clip(img, 0, 255).astype(np.uint8))
+    if not with_depth:
+        return img
+    info = {"m": m, "z": z, "horizon": horizon, "focal": focal, "cam_h": cam_h, "ex": ex,
+            "cx": cxm, "cy": cym, "fwd": fwd, "right": right, "W": W, "H": H, "far": far}
+    return img, info
+
+
+def peak_labels(terrain, cam, peaks, info, fines=None):
+    """見えている山頂の画面上の位置を返す: [(x, y, 山名, 標高, 距離)]。
+    手前の地形に隠れている山は入れない。"""
+    out = []
+    if not peaks:
+        return out
+    W, H, focal, horizon = info["W"], info["H"], info["focal"], info["horizon"]
+    m, z = info["m"], info["z"]
+    fwd, right = info["fwd"], info["right"]
+    for p in peaks:
+        x, y = terrain.to_xy(p["lon"], p["lat"])
+        dx, dy = x - info["cx"], y - info["cy"]
+        depth = dx * fwd[0] + dy * fwd[1]
+        if depth < 30 or depth > info["far"]:
+            continue
+        side = dx * right[0] + dy * right[1]
+        sx = W / 2 + side / depth * focal
+        if not (0 <= sx < W):
+            continue
+        # 山名の位置が少しずれていても山頂に合わせる(まわりで一番高い所)
+        radius = max(40.0, depth * 0.006)
+        h = None
+        for t in sorted(fines or [], key=lambda t: min(t.cx, t.cy)):
+            if t.contains(p["lon"], p["lat"]):
+                h = t.max_height_near(p["lon"], p["lat"], radius)
+                break
+        if h is None:
+            h = terrain.max_height_near(p["lon"], p["lat"], radius)
+        if h is None:
+            continue
+        drop = depth ** 2 / (2 * EARTH_R) * (1 - REFRACTION)
+        sy = horizon - (h * info["ex"] - drop - info["cam_h"]) / depth * focal
+        if not (0 <= sy < H):
+            continue
+        # 山頂のまわりより手前の地形が、山頂より上まで届いていたら隠れている
+        d = int(np.searchsorted(z, depth - radius * 2.5)) - 1
+        if d >= 0 and sy > m[d, int(sx)] + max(3.0, H * 0.006):
+            continue
+        ele = p["ele"] if p.get("ele") is not None else h
+        out.append((float(sx), float(sy), p["name"], float(ele), float(depth)))
+    return out
+
+
+def direction_name(yaw):
+    names = ["北", "北北東", "北東", "東北東", "東", "東南東", "南東", "南南東",
+             "南", "南南西", "南西", "西南西", "西", "西北西", "北西", "北北西"]
+    return names[int(((yaw % 360) + 11.25) // 22.5) % 16]
+
+
+def bearing(lon1, lat1, lon2, lat2):
+    """地点1から地点2への方位角(度)"""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360) % 360
+
+
+# ======================================================================
+#  鳥瞰図の窓
+# ======================================================================
+import threading
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
+)
+
+
+def _to_qimage(rgb):
+    h, w, _ = rgb.shape
+    return QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
+
+
+class Canvas(QWidget):
+    """景色を表示し、マウスとキーの操作を受け取る"""
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.image = None
+        self.message = ""
+        self.labels = []            # [(x, y, 山名, 標高, 距離)] 画像の座標
+        self.credit = ""
+        self._last = None
+        self.setMinimumSize(480, 270)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.OpenHandCursor)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(200, 215, 232))
+        if self.image is not None:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(QRectF(self.rect()), self.image)
+        if self.image is not None and self.labels:
+            self._draw_labels(p)
+        if self.credit:
+            f = QFont()
+            f.setPointSize(8)
+            p.setFont(f)
+            w = p.fontMetrics().horizontalAdvance(self.credit) + 10
+            r = QRectF(self.width() - w - 4, self.height() - 18, w, 16)
+            p.fillRect(r, QColor(255, 255, 255, 170))
+            p.setPen(QColor(60, 60, 60))
+            p.drawText(r, Qt.AlignCenter, self.credit)
+        if self.message:
+            f = QFont()
+            f.setPointSize(11)
+            p.setFont(f)
+            r = QRectF(0, self.height() / 2 - 20, self.width(), 40)
+            p.fillRect(r, QColor(255, 255, 255, 200))
+            p.setPen(QColor(40, 40, 40))
+            p.drawText(r, Qt.AlignCenter, self.message)
+        # 画面中央の印
+        p.setPen(QColor(255, 255, 255, 160))
+        c = QPointF(self.width() / 2, self.height() / 2)
+        p.drawLine(c + QPointF(-8, 0), c + QPointF(8, 0))
+        p.drawLine(c + QPointF(0, -8), c + QPointF(0, 8))
+
+    def _draw_labels(self, p):
+        """山名を、重ならないように高さをずらして描く"""
+        sx = self.width() / self.image.width()
+        sy = self.height() / self.image.height()
+        f = QFont()
+        f.setPointSize(10)
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        placed = []
+        p.setRenderHint(QPainter.Antialiasing)
+        # 高い山を優先して場所を取る
+        for x, y, name, ele, dist in sorted(self.labels, key=lambda l: -l[3])[:60]:
+            x, y = x * sx, y * sy
+            text = f"{name} {ele:,.0f}m"
+            w, h = fm.horizontalAdvance(text) + 8, fm.height() + 2
+            for k in range(8):
+                top = y - 26 - h - k * (h + 2)
+                if top < 2:
+                    break
+                r = QRectF(x - w / 2, top, w, h)
+                if not any(r.intersects(o) for o in placed):
+                    break
+            else:
+                continue
+            if top < 2:
+                continue
+            placed.append(r)
+            p.setPen(QColor(255, 255, 255, 220))
+            p.drawLine(QPointF(x, y - 2), QPointF(x, r.bottom()))
+            p.fillRect(r, QColor(255, 255, 255, 190))
+            p.setPen(QColor(40, 40, 40))
+            p.drawText(r, Qt.AlignCenter, text)
+            p.setBrush(QColor(200, 40, 40))
+            p.setPen(QColor(255, 255, 255))
+            p.drawEllipse(QPointF(x, y), 3, 3)
+
+    def mousePressEvent(self, e):
+        self._last = e.position()
+        self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        if self._last is None:
+            return
+        d = e.position() - self._last
+        self._last = e.position()
+        if e.buttons() & Qt.LeftButton:
+            self.owner.turn(d.x() * 0.25, -d.y() * 0.2)
+        elif e.buttons() & (Qt.RightButton | Qt.MiddleButton):
+            self.owner.move(-d.y() * 0.004, d.x() * -0.004)
+
+    def mouseReleaseEvent(self, e):
+        self._last = None
+        self.setCursor(Qt.OpenHandCursor)
+        self.owner.request_full()
+
+    def wheelEvent(self, e):
+        steps = e.angleDelta().y() / 120
+        if e.modifiers() & Qt.ShiftModifier:
+            self.owner.climb(1.15 ** steps)
+        else:
+            self.owner.move(steps * 0.03, 0)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        o = self.owner
+        moves = {Qt.Key_W: (0.03, 0), Qt.Key_S: (-0.03, 0), Qt.Key_A: (0, -0.03), Qt.Key_D: (0, 0.03)}
+        if k in moves:
+            o.move(*moves[k])
+        elif k == Qt.Key_Q:
+            o.climb(1.15)
+        elif k == Qt.Key_E:
+            o.climb(1 / 1.15)
+        elif k == Qt.Key_Left:
+            o.turn(-5, 0)
+        elif k == Qt.Key_Right:
+            o.turn(5, 0)
+        elif k == Qt.Key_Up:
+            o.turn(0, 3)
+        elif k == Qt.Key_Down:
+            o.turn(0, -3)
+        else:
+            return super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        if not e.isAutoRepeat():
+            self.owner.request_full()
+
+
+class BirdWindow(QWidget):
+    """鳥瞰図の窓。カメラが変わると camera_changed で知らせる"""
+    camera_changed = Signal(object)
+    closed = Signal()
+    _terrain_ready = Signal(int, object)
+    _near_ready = Signal(int, object)
+    _frame_ready = Signal(int, object)
+    _peaks_ready = Signal(int, object)
+
+    FOVS = [30, 45, 60, 75, 90]
+    EXAGS = ["1倍", "1.5倍", "2倍", "3倍", "5倍", "10倍"]
+    DISTS = ["5 km", "10 km", "20 km", "40 km"]
+
+    def __init__(self, parent, tiles, cam, title="鳥瞰図", online_ua=None):
+        super().__init__(parent, Qt.Window)
+        self.online_ua = online_ua          # ネットの標高タイルで補うとき、通信に使う名前
+        self.setWindowTitle(title)
+        self.resize(1000, 640)
+        self.tiles = tiles
+        self.cam = cam
+        self.terrain = None
+        self.terrain_gen = 0
+        self.building = False
+        self._terrain_ready.connect(self._apply_terrain, Qt.QueuedConnection)
+        self.near = []                  # 視点の近くの細かいデータ(何段か)
+        self.near_gen = 0
+        self.near_building = False
+        self._near_again = False
+        self._near_ready.connect(self._apply_near, Qt.QueuedConnection)
+        self.frame_gen = 0
+        self._frame_ready.connect(self._apply_frame, Qt.QueuedConnection)
+        self.extra_peaks = []           # 視点のまわりで取得した山名
+        self.peak_center = None
+        self.peak_gen = 0
+        self.peak_credit = ""
+        self._peaks_ready.connect(self._apply_peaks, Qt.QueuedConnection)
+
+        self.canvas = Canvas(self)
+        self.info = QLabel("")
+        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+        self.alt = QSlider(Qt.Horizontal)
+        self.alt.setRange(0, 1000)        # 対数目盛り 2m〜8000m
+        self.alt.setFixedWidth(160)
+        self.alt_label = QLabel()
+        self.alt.valueChanged.connect(self._alt_changed)
+        self.fov_box = QComboBox()
+        self.fov_box.addItems([f"{v}°" for v in self.FOVS])
+        self.ex_box = QComboBox()
+        self.ex_box.addItems(self.EXAGS)
+        self.dist_box = QComboBox()
+        self.dist_box.addItems(self.DISTS)
+        self.haze_box = QCheckBox("霞")
+        self.peak_box = QCheckBox("山名")
+        self.peak_box.setChecked(True)
+        self.peak_box.toggled.connect(lambda _on: (self.ensure_peaks(), self.redraw(full=True)))
+        self.peaks = []
+        save = QPushButton("画像で保存")
+        save.clicked.connect(self.save_image)
+
+        row = QHBoxLayout()
+        for w in (QLabel("高度(地面から)"), self.alt, self.alt_label, QLabel("  画角"), self.fov_box,
+                  QLabel("  高さの強調"), self.ex_box, QLabel("  見える距離"), self.dist_box,
+                  self.haze_box, self.peak_box):
+            row.addWidget(w)
+        row.addStretch(1)
+        row.addWidget(save)
+        help_ = QLabel("ドラッグ：向きを変える　右ドラッグ：移動　ホイール：前進・後退（Shift+ホイール：上昇・下降）"
+                       "　W/A/S/D：移動　Q/E：上昇・下降　矢印：向き")
+        help_.setStyleSheet("color: #666;")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.addWidget(self.canvas, 1)
+        lay.addLayout(row)
+        lay.addWidget(self.info)
+        lay.addWidget(help_)
+
+        self._set_controls()
+        self.fov_box.currentIndexChanged.connect(self._controls_changed)
+        self.ex_box.currentIndexChanged.connect(self._controls_changed)
+        self.dist_box.currentIndexChanged.connect(self._controls_changed)
+        self.haze_box.toggled.connect(self._controls_changed)
+
+        self.full_timer = QTimer(self, singleShot=True, interval=160)
+        self.full_timer.timeout.connect(lambda: self.redraw(full=True))
+        self.ensure_terrain()
+        self.ensure_peaks()
+
+    # ---------- 調整欄 ----------
+    @staticmethod
+    def _alt_from_slider(v):
+        return 2.0 * (4000 ** (v / 1000))
+
+    @staticmethod
+    def _slider_from_alt(a):
+        return int(round(math.log(max(a, 2.0) / 2.0) / math.log(4000) * 1000))
+
+    def _set_controls(self):
+        c = self.cam
+        self.alt.blockSignals(True)
+        self.alt.setValue(self._slider_from_alt(c.agl))
+        self.alt.blockSignals(False)
+        self.alt_label.setText(f"{c.agl:,.0f} m")
+        self.fov_box.setCurrentIndex(min(range(len(self.FOVS)), key=lambda i: abs(self.FOVS[i] - c.fov)))
+        exs = [float(s.replace("倍", "")) for s in self.EXAGS]
+        self.ex_box.setCurrentIndex(min(range(len(exs)), key=lambda i: abs(exs[i] - c.exaggeration)))
+        ds = [float(s.split()[0]) * 1000 for s in self.DISTS]
+        self.dist_box.setCurrentIndex(min(range(len(ds)), key=lambda i: abs(ds[i] - c.distance)))
+        self.haze_box.setChecked(c.haze)
+
+    def _alt_changed(self, v):
+        self.cam.agl = self._alt_from_slider(v)
+        self.alt_label.setText(f"{self.cam.agl:,.0f} m")
+        self.ensure_near()
+        self.changed()
+
+    def _controls_changed(self, *_):
+        c = self.cam
+        c.fov = float(self.FOVS[self.fov_box.currentIndex()])
+        c.exaggeration = float(self.ex_box.currentText().replace("倍", ""))
+        c.distance = float(self.dist_box.currentText().split()[0]) * 1000
+        c.haze = self.haze_box.isChecked()
+        self.ensure_terrain()
+        self.ensure_near()
+        self.changed(full=True)
+
+    # ---------- カメラ操作 ----------
+    def turn(self, dyaw, dpitch):
+        self.cam.yaw = (self.cam.yaw + dyaw) % 360
+        self.cam.pitch = max(-80.0, min(30.0, self.cam.pitch + dpitch))
+        self.changed()
+
+    def move(self, forward, side):
+        """forward, side は見える距離に対する割合"""
+        c = self.cam
+        step = max(30.0, min(c.distance, c.agl * 8 + 200))
+        a = math.radians(c.yaw)
+        de = (math.sin(a) * forward + math.cos(a) * side) * step
+        dn = (math.cos(a) * forward - math.sin(a) * side) * step
+        c.lat += dn / 110940.0
+        c.lon += de / (111320.0 * math.cos(math.radians(c.lat)))
+        self.ensure_terrain()
+        self.ensure_near()
+        self.ensure_peaks()
+        self.changed()
+
+    def climb(self, factor):
+        self.cam.agl = max(2.0, min(8000.0, self.cam.agl * factor))
+        self._set_controls()
+        self.ensure_near()
+        self.changed()
+
+    def set_camera(self, cam):
+        self.cam = cam
+        self._set_controls()
+        self.ensure_terrain()
+        self.ensure_near()
+        self.ensure_peaks()
+        self.changed(full=True)
+
+    # ---------- 地形データ ----------
+    def ensure_terrain(self):
+        """視点のまわりのデータが足りなければ、裏で作り直す"""
+        c = self.cam
+        need = c.distance * 1.1
+        t = self.terrain
+        if t is not None and not self.building:
+            x, y = t.to_xy(c.lon, c.lat)
+            margin = min(x, y, t.nx * t.cx - x, t.ny * t.cy - y)
+            if margin >= need * 0.75 or getattr(t, "radius", 0) >= need * 1.6:
+                return
+        if self.building:
+            self._rebuild_again = True
+            return
+        fail = getattr(self, "_fail_at", None)      # データがない場所で何度も作り直さない
+        if fail is not None and abs(fail[0] - c.lon) * 111320 * math.cos(math.radians(c.lat)) \
+                + abs(fail[1] - c.lat) * 110940 < need * 0.5:
+            return
+        self.building = True
+        self._rebuild_again = False
+        self.terrain_gen += 1
+        gen = self.terrain_gen
+        lon, lat, radius = c.lon, c.lat, need * 1.4
+        tiles, ua = self.tiles, self.online_ua
+        if t is None:
+            self.canvas.message = ("地形データを準備しています…（標高タイルを取得中）" if self.online_ua
+                                   else "地形データを準備しています…")
+            self.canvas.update()
+
+        def job():
+            try:
+                cell = 2 * radius / math.sqrt(6_000_000)
+                ter = build_terrain(gather_tiles(tiles, lon, lat, radius, cell, ua), lon, lat, radius)
+                ter.radius = radius
+                self._terrain_ready.emit(gen, ter)
+            except Exception as e:
+                self._terrain_ready.emit(gen, e)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _apply_terrain(self, gen, result):
+        self.building = False
+        if isinstance(result, Exception):
+            self._fail_at = (self.cam.lon, self.cam.lat)
+            if self.terrain is None:
+                self.canvas.message = "このあたりには標高データがありません"
+                self.canvas.update()
+        else:
+            self._fail_at = None
+            colors_changed = (self.terrain is None
+                              or self.terrain.value_range != result.value_range)
+            self.terrain = result
+            if colors_changed:          # 色の基準が変わったら近くのデータも作り直す
+                self.near = []
+            self.ensure_near()
+            self.canvas.message = ""
+            self.redraw(full=True)
+        if getattr(self, "_rebuild_again", False):
+            self.ensure_terrain()
+
+    def ensure_near(self):
+        """視点の近くの細かいデータ(何段か)を、必要なら裏で作り直す"""
+        if self.terrain is None:
+            return
+        c = self.cam
+        if self.near:
+            n = min(self.near, key=lambda t: t.radius)      # 一番細かい段
+            x, y = n.to_xy(c.lon, c.lat)
+            margin = min(x, y, n.nx * n.cx - x, n.ny * n.cy - y)
+            if margin >= n.radius * 0.45:
+                return
+        if self.near_building:
+            self._near_again = True
+            return
+        self.near_building = True
+        self._near_again = False
+        self.near_gen += 1
+        gen = self.near_gen
+        lon, lat = c.lon, c.lat
+        tiles, vr, coarse_r = self.tiles, self.terrain.value_range, self.terrain.radius
+        ua = self.online_ua
+
+        def job():
+            try:
+                fines = []
+                radii = fine_radii(tiles, lon, lat, coarse_r, online=bool(ua))
+                for r in reversed(radii):           # 広い段から作って、できた段から使う
+                    src = gather_tiles(tiles, lon, lat, r, 2 * r / math.sqrt(FINE_CELLS), ua)
+                    fines.append(build_terrain(src, lon, lat, r, max_cells=FINE_CELLS, value_range=vr))
+                    self._near_ready.emit(gen, (list(fines), len(fines) == len(radii)))
+                if not radii:
+                    self._near_ready.emit(gen, ([], True))
+            except Exception as e:
+                self._near_ready.emit(gen, e)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _apply_near(self, gen, result):
+        if gen != self.near_gen:
+            return
+        if isinstance(result, Exception):
+            self.near_building = False
+        else:
+            fines, finished = result
+            self.near = fines
+            self.redraw(full=True)
+            if finished:
+                self.near_building = False
+        if not self.near_building and self._near_again:
+            self.ensure_near()
+
+    # ---------- 描画 ----------
+    def changed(self, full=False):
+        self.camera_changed.emit(self.cam)
+        self.redraw(full=full)
+        if not full:
+            self.full_timer.start()
+
+    def request_full(self):
+        self.full_timer.start(60)
+
+    def redraw(self, full=True):
+        """full=False は操作中の下書き(半分の解像度ですぐ描く)、
+        full=True はきれいな絵(裏で描いて、できたら差し替える)"""
+        self._update_info()
+        if self.terrain is None:
+            return
+        w, h = self.canvas.width(), self.canvas.height()
+        self.frame_gen += 1
+        gen = self.frame_gen
+        peaks = self.all_peaks() if self.peak_box.isChecked() else []
+        if not full:
+            img, info = render_view(self.terrain, self.cam, max(64, w // 2), max(36, h // 2),
+                                    steps=420, near=self.near, with_depth=True)
+            self.canvas.image = _to_qimage(img)
+            self.canvas.labels = peak_labels(self.terrain, self.cam, peaks, info, self.near)
+            self.canvas.update()
+            return
+        import copy
+        ter, cam, near = self.terrain, copy.copy(self.cam), list(self.near)
+
+        def job():
+            try:
+                img, info = render_view(ter, cam, max(64, w), max(36, h), near=near, with_depth=True)
+                self._frame_ready.emit(gen, (img, peak_labels(ter, cam, peaks, info, near)))
+            except Exception as e:
+                self._frame_ready.emit(gen, e)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _apply_frame(self, gen, result):
+        if gen != self.frame_gen or isinstance(result, Exception):
+            return                  # その間にカメラが動いた
+        img, labels = result
+        self.canvas.image = _to_qimage(img)
+        self.canvas.labels = labels
+        self.canvas.update()
+
+    def set_peaks(self, peaks, credit=""):
+        self.peaks = peaks or []
+        self.peak_credit = credit or peakdata.CREDIT
+        self._update_credit()
+        self.ensure_peaks()
+        self.redraw(full=True)
+
+    def all_peaks(self):
+        """もらった山名と、視点のまわりで取得した山名を合わせる(重複は除く)"""
+        seen, out = set(), []
+        for p in list(self.peaks) + list(self.extra_peaks):
+            key = (p["name"], round(p["lat"], 3), round(p["lon"], 3))
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+        return out
+
+    def _update_credit(self):
+        parts = []
+        if self.online_ua:
+            parts.append(demtiles.CREDIT)
+        if self.all_peaks():
+            parts.append(self.peak_credit or peakdata.CREDIT)
+        self.canvas.credit = "　".join(parts)
+
+    def ensure_peaks(self):
+        """視点のまわりの山名がなければ取得する(15km 以上動いたら取り直す)"""
+        if not self.peak_box.isChecked():
+            return
+        c = self.cam
+        if self.peak_center is not None:
+            lon0, lat0 = self.peak_center
+            moved = math.hypot((c.lon - lon0) * 111320 * math.cos(math.radians(c.lat)),
+                               (c.lat - lat0) * 110940)
+            if moved < 15000:
+                return
+        self.peak_center = (c.lon, c.lat)
+        self.peak_gen += 1
+        gen = self.peak_gen
+        r = max(c.distance, 20000) * 1.3
+        dlat = r / 110940.0
+        dlon = r / (111320.0 * math.cos(math.radians(c.lat)))
+        bbox = (c.lon - dlon, c.lat - dlat, c.lon + dlon, c.lat + dlat)
+        ua = self.online_ua or "TOPOMIRU"
+
+        def job():
+            try:
+                self._peaks_ready.emit(gen, peakdata.in_bbox(peakdata.fetch_peaks(bbox, ua), bbox))
+            except Exception as e:
+                self._peaks_ready.emit(gen, e)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _apply_peaks(self, gen, result):
+        if gen != self.peak_gen:
+            return
+        if isinstance(result, Exception):
+            self.peak_center = None         # 次に動いたときにもう一度試す
+            return
+        self.extra_peaks = result
+        self._update_credit()
+        self.redraw(full=True)
+
+    def _update_info(self):
+        c = self.cam
+        g = self.terrain.height_at(c.lon, c.lat) if self.terrain else 0.0
+        self.info.setText(
+            f"視点 {c.lat:.5f}, {c.lon:.5f}　地面の標高 {g:,.0f} m　視点の標高 {g + c.agl:,.0f} m　｜　"
+            f"向き {direction_name(c.yaw)}（{c.yaw:.0f}°）　"
+            + (f"見下ろし {-c.pitch:.0f}°" if c.pitch < 0 else f"見上げ {c.pitch:.0f}°" if c.pitch > 0 else "水平"))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.full_timer.start()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.canvas.setFocus()
+
+    def save_image(self):
+        if self.terrain is None:
+            return
+        import os
+        path, _ = QFileDialog.getSaveFileName(self, "鳥瞰図を画像で保存",
+                                              os.path.expanduser("~/鳥瞰図.png"), "PNG画像 (*.png)")
+        if path:
+            self.canvas.grab().save(path)       # 山名も含めて今の画面を保存
+
+    def closeEvent(self, e):
+        self.closed.emit()
+        super().closeEvent(e)
