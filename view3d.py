@@ -343,7 +343,7 @@ def bearing(lon1, lat1, lon2, lat2):
 import threading
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
@@ -363,6 +363,7 @@ class Canvas(QWidget):
         self.image = None
         self.message = ""
         self.labels = []            # [(x, y, 山名, 標高, 距離)] 画像の座標
+        self.vertical = True        # 山名を縦書きにする
         self.credit = ""
         self._last = None
         self.setMinimumSize(480, 270)
@@ -400,7 +401,140 @@ class Canvas(QWidget):
         p.drawLine(c + QPointF(-8, 0), c + QPointF(8, 0))
         p.drawLine(c + QPointF(0, -8), c + QPointF(0, 8))
 
+    # 縦書きのとき向きを90度回して描く文字
+    ROTATE_CHARS = set("ー－-—〜~～（）()「」[]［］…=＝")
+
     def _draw_labels(self, p):
+        if self.vertical:
+            self._draw_labels_vertical(p)
+        else:
+            self._draw_labels_horizontal(p)
+
+    def _draw_vertical_text(self, p, text, cx, top, fm):
+        """1文字ずつ縦に並べて描く。描いた高さを返す"""
+        ch = fm.height() * 0.92
+        y = top
+        for c in text:
+            if c in self.ROTATE_CHARS:
+                p.save()
+                p.translate(cx, y + ch / 2)
+                p.rotate(90)
+                p.drawText(QRectF(-ch / 2, -ch / 2, ch, ch), Qt.AlignCenter, c)
+                p.restore()
+            else:
+                p.drawText(QRectF(cx - ch / 2, y, ch, ch), Qt.AlignCenter, c)
+            y += ch
+        return y - top
+
+    def _draw_labels_vertical(self, p):
+        """カシミール展望図のような縦書きの山名。上にそろえて並べ、山頂と線で結ぶ。
+        混んでいる所は左右に振り分ける。"""
+        sx = self.width() / self.image.width()
+        sy = self.height() / self.image.height()
+        name_font = QFont()
+        name_font.setPointSize(10)
+        name_font.setBold(True)
+        ele_font = QFont()
+        ele_font.setPointSize(8)
+        p.setFont(name_font)
+        fm_name = p.fontMetrics()
+        p.setFont(ele_font)
+        fm_ele = p.fontMetrics()
+        col_w = fm_name.height() + 4             # 1列の幅
+        top = 8.0
+
+        # 高い山から、画面の幅に入る数だけ選ぶ
+        cand = sorted(self.labels, key=lambda l: -l[3])
+        cand = cand[:max(1, int(self.width() / (col_w + 2)))]
+        items, side = [], []
+        for x, y, name, ele, dist in cand:
+            x, y = x * sx, y * sy
+            ele_text = f"{ele:.0f}"
+            h = (len(name) * fm_name.height() * 0.92 + 4 + len(ele_text) * fm_ele.height() * 0.92 + 6)
+            if top + h > y - 10:        # 山頂が高すぎて上に置けない → 山頂の横に小さく横書き
+                side.append((x, y, f"{name} {ele:,.0f}m"))
+                continue
+            items.append({"px": x, "py": y, "name": name, "ele": ele_text, "h": h, "x": x})
+        if not items:
+            self._draw_side_labels(p, side, ele_font, fm_ele)
+            return
+
+        # 横に並べ直す: 重なったら右へずらし、はみ出した分は全体を左へ戻す
+        items.sort(key=lambda it: it["px"])
+        gap = col_w + 2
+        for _ in range(3):
+            for i in range(1, len(items)):
+                items[i]["x"] = max(items[i]["x"], items[i - 1]["x"] + gap)
+            over = items[-1]["x"] - (self.width() - col_w / 2 - 2)
+            if over > 0:
+                items[-1]["x"] -= over
+                for i in range(len(items) - 2, -1, -1):
+                    items[i]["x"] = min(items[i]["x"], items[i + 1]["x"] - gap)
+            # 群れごとに、もとの位置の真ん中へ寄せる
+            i = 0
+            while i < len(items):
+                j = i
+                while j + 1 < len(items) and items[j + 1]["x"] - items[j]["x"] <= gap + 0.5:
+                    j += 1
+                want = sum(it["px"] for it in items[i:j + 1]) / (j - i + 1)
+                have = sum(it["x"] for it in items[i:j + 1]) / (j - i + 1)
+                shift = want - have
+                lo = col_w / 2 + 2 - items[i]["x"]
+                hi = self.width() - col_w / 2 - 2 - items[j]["x"]
+                shift = max(lo, min(hi, shift))
+                if i > 0:
+                    shift = max(shift, items[i - 1]["x"] + gap - items[i]["x"])
+                for it in items[i:j + 1]:
+                    it["x"] += shift
+                i = j + 1
+
+        p.setRenderHint(QPainter.Antialiasing)
+        for it in items:
+            x, bottom = it["x"], top + it["h"]
+            # 山頂から名前まで(ずらした所は斜めに)
+            p.setPen(QPen(QColor(255, 255, 255, 230), 1.2))
+            mid = bottom + 6
+            p.drawLine(QPointF(it["px"], it["py"] - 3), QPointF(it["px"], max(mid + 4, it["py"] - 14)))
+            p.drawLine(QPointF(it["px"], max(mid + 4, it["py"] - 14)), QPointF(x, mid))
+            p.drawLine(QPointF(x, mid), QPointF(x, bottom))
+            # 名前の札
+            r = QRectF(x - col_w / 2, top, col_w, it["h"])
+            p.fillRect(r, QColor(255, 255, 255, 200))
+            p.setPen(QColor(35, 35, 35))
+            p.setFont(name_font)
+            used = self._draw_vertical_text(p, it["name"], x, top + 2, fm_name)
+            p.setFont(ele_font)
+            p.setPen(QColor(150, 40, 30))
+            self._draw_vertical_text(p, it["ele"], x, top + 2 + used + 4, fm_ele)
+            # 山頂の点
+            p.setBrush(QColor(200, 40, 40))
+            p.setPen(QColor(255, 255, 255))
+            p.drawEllipse(QPointF(it["px"], it["py"]), 3, 3)
+        self._draw_side_labels(p, side, ele_font, fm_ele)
+
+    def _draw_side_labels(self, p, side, ele_font, fm_ele):
+        """上に置けなかった山名を、山頂の横に小さく横書きで描く(縦書きの札より手前に)"""
+        if not side:
+            return
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setFont(ele_font)
+        placed = []
+        for x, y, text in side:
+            w, h = fm_ele.horizontalAdvance(text) + 6, fm_ele.height() + 2
+            r = QRectF(x + 6, y - h / 2, w, h)
+            if r.right() > self.width():
+                r.moveRight(x - 6)
+            if any(r.intersects(o) for o in placed):
+                continue
+            placed.append(r)
+            p.fillRect(r, QColor(255, 255, 255, 200))
+            p.setPen(QColor(35, 35, 35))
+            p.drawText(r, Qt.AlignCenter, text)
+            p.setBrush(QColor(200, 40, 40))
+            p.setPen(QColor(255, 255, 255))
+            p.drawEllipse(QPointF(x, y), 3, 3)
+
+    def _draw_labels_horizontal(self, p):
         """山名を、重ならないように高さをずらして描く"""
         sx = self.width() / self.image.width()
         sy = self.height() / self.image.height()
@@ -551,13 +685,17 @@ class BirdWindow(QWidget):
         self.peak_box.setChecked(True)
         self.peak_box.toggled.connect(lambda _on: (self.ensure_peaks(), self.redraw(full=True)))
         self.peaks = []
+        self.vertical_box = QCheckBox("縦書き")
+        self.vertical_box.setChecked(True)
+        self.vertical_box.setToolTip("山名を縦書きにして上にそろえる（カシミール展望図風）")
+        self.vertical_box.toggled.connect(self._vertical_changed)
         save = QPushButton("画像で保存")
         save.clicked.connect(self.save_image)
 
         row = QHBoxLayout()
         for w in (QLabel("高度(地面から)"), self.alt, self.alt_label, QLabel("  画角"), self.fov_box,
                   QLabel("  高さの強調"), self.ex_box, QLabel("  見える距離"), self.dist_box,
-                  self.haze_box, self.peak_box, QLabel("  地面"), self.ground_box):
+                  self.haze_box, self.peak_box, self.vertical_box, QLabel("  地面"), self.ground_box):
             row.addWidget(w)
         row.addStretch(1)
         row.addWidget(save)
@@ -620,6 +758,10 @@ class BirdWindow(QWidget):
         self.ensure_terrain()
         self.ensure_near()
         self.changed(full=True)
+
+    def _vertical_changed(self, on):
+        self.canvas.vertical = on
+        self.canvas.update()
 
     def _ground_changed(self, name):
         self.ground = name
