@@ -31,9 +31,11 @@ Architecture: all
 Depends: python3, python3-numpy, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets
 Maintainer: ${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>
 Homepage: ${HOMEPAGE}
-Description: 国土地理院の標高データで地形を見る地図ソフト
- 基盤地図情報 数値標高モデル(zip)や地理院の標高タイルを読み込み、
- 段彩図・陰影起伏図、断面図、3D鳥瞰図(山名つき)で表示します。
+Description: Terrain map viewer for GSI elevation data (Japan)
+ Shows elevation data from the Geospatial Information Authority of Japan
+ (Fundamental Geospatial Data DEM zip files or GSI elevation tiles) as
+ color relief and hillshade maps, elevation profiles, and 3D bird's-eye
+ views with mountain names.
 EOF
 
 find "$OUT" -type d -exec chmod 755 {} \;

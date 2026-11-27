@@ -26,8 +26,8 @@ import demtiles
 import tiles
 
 APP_NAME = "TOPOMIRU"
-APP_VERSION = "0.8.0"   # 新しい版を出すときはここを書き換える
-APP_DATE = "2026-11-16"
+APP_VERSION = "0.8.1"   # 新しい版を出すときはここを書き換える
+APP_DATE = "2026-11-27"
 
 APP_AUTHOR = "飯田顕治"
 APP_LICENSE = "MIT License"
@@ -52,6 +52,7 @@ def _homepage():
 
 # 版ごとの変更点(新しいものを上に書く)
 HISTORY = [
+    ("0.8.1", "地図を動かすと、見えている範囲の山名を自動で取得して表示。パッケージの説明を英語に（アプリセンターの文字化け対策）"),
     ("0.8.0", "鳥瞰図の地面に航空写真・標準地図・淡色地図を貼れるように（地面の切り替え）"),
     ("0.7.2", "公開の準備：MITライセンス、作者情報、説明書"),
     ("0.7.1", "鳥瞰図で視点のまわりの山名も取得(標高データの範囲外でも山名が出る)"),
@@ -545,6 +546,7 @@ class LegendWidget(QWidget):
 class MainWindow(QMainWindow):
     _detail_ready = Signal(int, object)     # 裏で作った詳細表示の絵が届いた
     _peaks_ready = Signal(int, object)      # 山名データが届いた
+    _cell_ready = Signal(object, object)    # 地図を動かして取った区画の山名が届いた
 
     def __init__(self):
         super().__init__()
@@ -565,6 +567,13 @@ class MainWindow(QMainWindow):
         self.peaks = []
         self.peaks_gen = 0
         self._peaks_ready.connect(self._apply_peaks, Qt.QueuedConnection)
+        self.peak_store = {}            # これまでに取った山名(重複なし)
+        self.peak_cells_done = set()    # 取得済みの区画
+        self.peak_cells_busy = set()    # 取得中の区画
+        self.peak_fail_shown = False
+        self.peak_timer = QTimer(self, singleShot=True, interval=700)
+        self.peak_timer.timeout.connect(self.fetch_visible_peaks)
+        self._cell_ready.connect(self._apply_cell, Qt.QueuedConnection)
 
         self.view = MapView()
         self.setCentralWidget(self.view)
@@ -574,6 +583,7 @@ class MainWindow(QMainWindow):
         self.tile_layer = tiles.TileLayer(self.view, f"{APP_NAME}/{APP_VERSION}")
         self.view.view_changed.connect(self.tile_layer.request_update)
         self.view.view_changed.connect(self.request_detail)
+        self.view.view_changed.connect(lambda: self.peak_timer.start())
         self.view.files_dropped.connect(self.load)
         self.tile_layer.status.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
 
@@ -941,20 +951,69 @@ class MainWindow(QMainWindow):
         if gen != self.peaks_gen:
             return
         if isinstance(result, Exception):
-            self.peaks = []
             self.statusBar().showMessage(f"{result}　山名なしで表示します", 10000)
-        else:
-            self.peaks = result
-            self.statusBar().showMessage(f"山名 {len(result)} 件を読み込みました", 5000)
+            return
+        self.statusBar().showMessage(f"山名 {len(result)} 件を読み込みました", 5000)
+        self._add_peaks(result)
+
+    def _add_peaks(self, peaks):
+        """山名をためて、地図と鳥瞰図に反映する"""
+        before = len(self.peak_store)
+        for p in peaks:
+            self.peak_store[peakdata.peak_key(p)] = p
+        if len(self.peak_store) == before and self.peaks:
+            return
+        self.peaks = list(self.peak_store.values())
         self.view.peaks = self.peaks
         self.view.viewport().update()
         w = getattr(self, "bird_window", None)
         if w is not None and w.isVisible():
             w.set_peaks(self.peaks, peakdata.CREDIT)
 
+    # 地図を動かしたら、見えている範囲の山名を取りにいく
+    MAX_PEAK_VIEW_DEG = 1.2     # これより広く見ているときは取らない(取りすぎ防止)
+
+    def fetch_visible_peaks(self):
+        if not self.peak_action.isChecked():
+            return
+        r = self.view.visible_scene_rect()
+        w_, n_ = tiles.scene_to_lonlat(r.left(), r.top())
+        e_, s_ = tiles.scene_to_lonlat(r.right(), r.bottom())
+        if e_ - w_ > self.MAX_PEAK_VIEW_DEG or n_ - s_ > self.MAX_PEAK_VIEW_DEG:
+            return
+        if not (122 <= (w_ + e_) / 2 <= 154 and 20 <= (s_ + n_) / 2 <= 46):
+            return                  # 日本の外
+        todo = [c for c in peakdata.cells_for((w_, s_, e_, n_))
+                if c not in self.peak_cells_done and c not in self.peak_cells_busy]
+        if not todo:
+            return
+        self.peak_cells_busy.update(todo)
+        ua = f"{APP_NAME}/{APP_VERSION}"
+
+        def job():
+            for cell in todo:         # 1区画ずつ順番に(サーバーに負担をかけない)
+                try:
+                    self._cell_ready.emit(cell, peakdata.fetch_cell(cell, ua))
+                except Exception as e:
+                    self._cell_ready.emit(cell, e)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _apply_cell(self, cell, result):
+        self.peak_cells_busy.discard(cell)
+        if isinstance(result, Exception):
+            if not self.peak_fail_shown:   # 失敗は一度だけお知らせ。次に動かしたとき取り直す
+                self.peak_fail_shown = True
+                self.statusBar().showMessage(f"{result}", 8000)
+            return
+        self.peak_cells_done.add(cell)
+        self._add_peaks(result)
+
     def _toggle_peaks(self, on):
         self.view.show_peaks = on
         self.view.viewport().update()
+        if on:
+            self.fetch_visible_peaks()
 
     # ---------- 鳥瞰図 ----------
     def toggle_bird(self, on):
@@ -1225,8 +1284,6 @@ class MainWindow(QMainWindow):
         self.view.online_dem = False
         self.dem_tiles, self.mosaic = [], None
         self.peaks_gen += 1
-        self.peaks = []
-        self.view.peaks = []
         self.data_label.setText("")
         self.detail_gen += 1
         self.detail_mosaic = None

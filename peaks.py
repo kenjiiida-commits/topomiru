@@ -88,3 +88,27 @@ def fetch_peaks(bbox, user_agent="TOPOMIRU", timeout=60):
 def in_bbox(peaks, bbox):
     w, s, e, n = bbox
     return [p for p in peaks if w <= p["lon"] <= e and s <= p["lat"] <= n]
+
+
+# ---------- 地図を動かしたときに、見えている範囲の山名を少しずつ取る ----------
+CELL = 0.5      # 0.5度四方ごとに区切って取得・保存する
+
+
+def cells_for(bbox):
+    """範囲にかかる区画の番号 (i, j) の一覧(中心に近い順)"""
+    w, s, e, n = bbox
+    i0, i1 = math.floor(w / CELL), math.floor(e / CELL)
+    j0, j1 = math.floor(s / CELL), math.floor(n / CELL)
+    cx, cy = (w + e) / 2 / CELL, (s + n) / 2 / CELL
+    cells = [(i, j) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1)]
+    return sorted(cells, key=lambda c: (c[0] + 0.5 - cx) ** 2 + (c[1] + 0.5 - cy) ** 2)
+
+
+def fetch_cell(cell, user_agent="TOPOMIRU"):
+    i, j = cell
+    bbox = (i * CELL, j * CELL, (i + 1) * CELL, (j + 1) * CELL)
+    return in_bbox(fetch_peaks(bbox, user_agent), bbox)
+
+
+def peak_key(p):
+    return (p["name"], round(p["lat"], 4), round(p["lon"], 4))
