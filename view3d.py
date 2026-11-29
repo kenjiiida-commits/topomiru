@@ -580,10 +580,13 @@ class Canvas(QWidget):
             return
         d = e.position() - self._last
         self._last = e.position()
+        # ふつうは「景色をつかんで動かす」向き(マウスを右へ動かすと景色も右へ動く)。
+        # 反転するとゲームの視点操作と同じ向き(右へ動かすと右を向く)
+        k = -1.0 if self.owner.invert_drag else 1.0
         if e.buttons() & Qt.LeftButton:
-            self.owner.turn(d.x() * 0.25, -d.y() * 0.2)
+            self.owner.turn(-d.x() * 0.25 * k, d.y() * 0.2 * k)
         elif e.buttons() & (Qt.RightButton | Qt.MiddleButton):
-            self.owner.move(-d.y() * 0.004, d.x() * -0.004)
+            self.owner.move(d.y() * 0.004 * k, -d.x() * 0.004 * k)
 
     def mouseReleaseEvent(self, e):
         self._last = None
@@ -689,6 +692,14 @@ class BirdWindow(QWidget):
         self.vertical_box.setChecked(True)
         self.vertical_box.setToolTip("山名を縦書きにして上にそろえる（カシミール展望図風）")
         self.vertical_box.toggled.connect(self._vertical_changed)
+        from PySide6.QtCore import QSettings
+        self.settings = QSettings("topomiru", "topomiru")
+        self.invert_drag = self.settings.value("bird_invert_drag", False, type=bool)
+        self.invert_box = QCheckBox("ドラッグを反転")
+        self.invert_box.setChecked(self.invert_drag)
+        self.invert_box.setToolTip("オフ：景色をつかんで動かす（マウスを右へ動かすと景色も右へ）\n"
+                                   "オン：視点を動かす（マウスを右へ動かすと右を向く）")
+        self.invert_box.toggled.connect(self._invert_changed)
         save = QPushButton("画像で保存")
         save.clicked.connect(self.save_image)
 
@@ -698,8 +709,9 @@ class BirdWindow(QWidget):
                   self.haze_box, self.peak_box, self.vertical_box, QLabel("  地面"), self.ground_box):
             row.addWidget(w)
         row.addStretch(1)
+        row.addWidget(self.invert_box)
         row.addWidget(save)
-        help_ = QLabel("ドラッグ：向きを変える　右ドラッグ：移動　ホイール：前進・後退（Shift+ホイール：上昇・下降）"
+        help_ = QLabel("ドラッグ：景色をつかんで向きを変える　右ドラッグ：景色をつかんで移動　ホイール：前進・後退（Shift+ホイール：上昇・下降）"
                        "　W/A/S/D：移動　Q/E：上昇・下降　矢印：向き")
         help_.setStyleSheet("color: #666;")
         lay = QVBoxLayout(self)
@@ -758,6 +770,10 @@ class BirdWindow(QWidget):
         self.ensure_terrain()
         self.ensure_near()
         self.changed(full=True)
+
+    def _invert_changed(self, on):
+        self.invert_drag = on
+        self.settings.setValue("bird_invert_drag", on)
 
     def _vertical_changed(self, on):
         self.canvas.vertical = on
