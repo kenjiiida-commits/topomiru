@@ -88,6 +88,7 @@ def render(mosaic, mode=MODE_COLOR_SHADE, exaggeration=1.0, value_range=None):
     out = np.empty(elev.shape + (4,), dtype=np.uint8)
     out[..., :3] = rgb.astype(np.uint8)
     out[..., 3] = 255
+    out[kind == KIND_NODATA, 3] = 0       # データのない所は透明にして、下の背景地図を見せる
     return out, (lo, hi)
 
 

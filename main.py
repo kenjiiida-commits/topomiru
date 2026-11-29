@@ -26,7 +26,7 @@ import demtiles
 import tiles
 
 APP_NAME = "TOPOMIRU"
-APP_VERSION = "0.8.3"   # 新しい版を出すときはここを書き換える
+APP_VERSION = "0.8.4"   # 新しい版を出すときはここを書き換える
 APP_DATE = "2026-11-30"
 
 APP_AUTHOR = "飯田顕治"
@@ -52,6 +52,7 @@ def _homepage():
 
 # 版ごとの変更点(新しいものを上に書く)
 HISTORY = [
+    ("0.8.4", "zipを開いたとき、データのない所（5mメッシュの空白など）を標高タイルの10mで自動的に埋める。残った「データなし」は透明にして背景地図を見せる"),
     ("0.8.3", "鳥瞰図のドラッグを、景色をつかんで動かす向きに変更（「ドラッグを反転」で前の向きにも戻せる）"),
     ("0.8.2", "鳥瞰図の山名を縦書きに（上にそろえて並べ、混んでいる所は左右に振り分けて斜めの線で結ぶ）"),
     ("0.8.1", "地図を動かすと、見えている範囲の山名を自動で取得して表示。パッケージの説明を英語に（アプリセンターの文字化け対策）"),
@@ -538,7 +539,7 @@ class LegendWidget(QWidget):
             p.drawText(left + 34, int(y) + 4, f"{value:,.0f} m")
         y = top + height + 24
         for color, label in ((render.SEA_COLOR, "海"), (render.WATER_COLOR, "湖・川"),
-                             (render.NODATA_COLOR, "データなし")):
+                             (render.NODATA_COLOR, "データなし（透明）")):
             p.fillRect(left, y - 10, 24, 12, QColor(*color))
             p.drawRect(left, y - 10, 24, 12)
             p.drawText(left + 34, y, label)
@@ -645,6 +646,9 @@ class MainWindow(QMainWindow):
             self.mode_group.addAction(a)
             m_dem.addAction(a)
         m_view.addSeparator()
+        self.fill_action = QAction("zipを開くとき、データのない所を標高タイルで埋める", self, checkable=True)
+        self.fill_action.setChecked(True)
+        m_view.addAction(self.fill_action)
         self.online_action = QAction("鳥瞰図でデータの外を標高タイルで補う", self, checkable=True)
         self.online_action.setChecked(True)
         m_view.addAction(self.online_action)
@@ -791,10 +795,26 @@ class MainWindow(QMainWindow):
         base = list(self.dem_tiles) if add else []
         mode, ex = self.mode, self.exaggeration
 
+        fill = self.fill_action.isChecked()
+        ua = f"{APP_NAME}/{APP_VERSION}"
+
         def work(progress, cancelled):
             new_tiles, errors = dem_reader.load_paths(paths, progress, cancelled)
             if not new_tiles:
                 return new_tiles, errors, None, None
+            if fill:
+                # データのない所(5mメッシュの空白など)を、全国にある標高タイル(10m)で埋める
+                progress(None, "データのない所を調べています…")
+                m0 = dem_reader.build_mosaic(base + new_tiles, max_cells=4_000_000)
+                gap = float(np.mean(m0.kind == dem_reader.KIND_NODATA))
+                if gap > 0.005:
+                    progress(None, f"データのない所（{gap * 100:.0f}%）を標高タイルで埋めています…")
+                    try:
+                        bbox = (m0.lon_w, m0.lat_s, m0.lon_e, m0.lat_n)
+                        new_tiles = new_tiles + demtiles.get_area(bbox, ua, with_5m=False,
+                                                                  progress=progress, cancelled=cancelled)
+                    except demtiles.NotAvailable:
+                        errors = errors + ["標高タイルを取得できなかったため、データのない所はそのままです"]
             progress(None, "標高データをつなぎ合わせています…")
             mosaic = dem_reader.build_mosaic(base + new_tiles)
             progress(None, "地図を描いています…")
@@ -1250,6 +1270,7 @@ class MainWindow(QMainWindow):
         self.fit_box.setChecked(st.value("fit_colors", True, type=bool))
         self.peak_action.setChecked(st.value("show_peaks", True, type=bool))
         self.online_action.setChecked(st.value("online_dem", True, type=bool))
+        self.fill_action.setChecked(st.value("fill_gaps", True, type=bool))
 
     def closeEvent(self, e):
         st = self.settings
@@ -1261,6 +1282,7 @@ class MainWindow(QMainWindow):
         st.setValue("fit_colors", self.fit_box.isChecked())
         st.setValue("show_peaks", self.peak_action.isChecked())
         st.setValue("online_dem", self.online_action.isChecked())
+        st.setValue("fill_gaps", self.fill_action.isChecked())
         st.sync()
         super().closeEvent(e)
 
