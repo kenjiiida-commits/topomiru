@@ -10,7 +10,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/DEBIAN" "$OUT/usr/bin" "$OUT/usr/share/topomiru" "$OUT/usr/share/applications" \
          "$OUT/usr/share/icons/hicolor/scalable/apps" "$OUT/usr/share/doc/topomiru"
 
-cp main.py dem_reader.py render.py tiles.py section.py view3d.py peaks.py demtiles.py photo.py "$OUT/usr/share/topomiru/"
+cp main.py dem_reader.py render.py tiles.py section.py view3d.py peaks.py demtiles.py photo.py sun.py "$OUT/usr/share/topomiru/"
 echo "$HOMEPAGE" > "$OUT/usr/share/topomiru/homepage"
 cp packaging/topomiru.desktop "$OUT/usr/share/applications/"
 cp packaging/topomiru.svg "$OUT/usr/share/icons/hicolor/scalable/apps/"

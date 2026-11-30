@@ -14,6 +14,7 @@ import dem_reader
 import demtiles
 import peaks as peakdata
 import photo
+import sun
 import render
 
 EARTH_R = 6371000.0
@@ -39,7 +40,11 @@ class Camera:
 class Terrain:
     """3D表示用の標高と色。メートル単位の平面(東向きx・南向きy)で扱う"""
 
-    def __init__(self, mosaic, colors):
+    def __init__(self, mosaic, colors, base=None, photo_ground=False):
+        """colors: 光を当てた色。base: 光を当てる前の色(あとで光を当て直すため)"""
+        self.base = base
+        self.photo_ground = photo_ground
+        self.light_key = None
         self.lon_w, self.lat_n = mosaic.lon_w, mosaic.lat_n
         self.dlon, self.dlat = mosaic.dlon, mosaic.dlat
         self.cx, self.cy = mosaic.cell_size_m()
@@ -48,13 +53,25 @@ class Terrain:
         elev = np.nan_to_num(mosaic.elev, nan=0.0).astype(np.float32)
         self.ny, self.nx = elev.shape
         # 遠くは粗いデータを使う(ちらつき防止)。2倍ずつ粗くした段を作る
-        self.levels = [(elev, colors.astype(np.uint8))]
+        self.levels = self._pyramid(elev, colors)
+
+    @staticmethod
+    def _pyramid(elev, colors):
+        levels = [(elev, colors.astype(np.uint8))]
         e, c = elev, colors.astype(np.float32)
-        while min(e.shape) > 16 and len(self.levels) < 8:
+        while min(e.shape) > 16 and len(levels) < 8:
             h, w = (e.shape[0] // 2) * 2, (e.shape[1] // 2) * 2
             e = e[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
             c = c[:h, :w].reshape(h // 2, 2, w // 2, 2, 3).mean(axis=(1, 3))
-            self.levels.append((e.astype(np.float32), np.round(c).astype(np.uint8)))
+            levels.append((e.astype(np.float32), np.round(c).astype(np.uint8)))
+        return levels
+
+    def lit_levels(self, light):
+        """光 light を当て直した段の一覧を作る(裏で計算して、あとで levels に入れる)"""
+        elev = self.levels[0][0]
+        shade = render.hillshade(elev, self.cx, self.cy, azimuth=light.az, altitude=max(light.alt, 0.5))
+        colors = sun.apply_light(self.base, shade, light, photo=self.photo_ground)
+        return self._pyramid(elev, colors)
 
     def contains(self, lon, lat):
         return (self.lon_w <= lon <= self.lon_w + self.nx * self.dlon
@@ -88,20 +105,24 @@ class Terrain:
 
 
 def build_terrain(tiles, lon, lat, radius_m, max_cells=6_000_000, mode=render.MODE_COLOR_SHADE,
-                  value_range=None, ground="段彩", ua=None):
+                  value_range=None, ground="段彩", ua=None, light=None):
     """視点のまわり radius_m の範囲で3D用のデータを作る"""
     dlat = radius_m / 110940.0
     dlon = radius_m / (111320.0 * math.cos(math.radians(lat)))
     bbox = (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
     mosaic = dem_reader.build_mosaic(tiles, max_cells=max_cells, bbox=bbox)
     vr = value_range or render.elevation_range(mosaic.elev)
-    rgba, _ = render.render(mosaic, mode, 1.0, vr)
-    colors = rgba[..., :3]
+    light = light or sun.FIXED
+    # 光を当てる前の色(段彩、または航空写真・地図)
+    rgba, _ = render.render(mosaic, render.MODE_COLOR, 1.0, vr)
+    base = rgba[..., :3].copy()
     if ground != "段彩":                     # 航空写真・地図を貼る
-        cx, cy = mosaic.cell_size_m()
-        raw = photo.ground_colors(mosaic, ground, ua or "TOPOMIRU", colors)
-        colors = photo.shade(raw, render.hillshade(mosaic.elev, cx, cy))
-    ter = Terrain(mosaic, colors)
+        base = photo.ground_colors(mosaic, ground, ua or "TOPOMIRU", base)
+    cx, cy = mosaic.cell_size_m()
+    shade = render.hillshade(mosaic.elev, cx, cy, azimuth=light.az, altitude=max(light.alt, 0.5))
+    colors = sun.apply_light(base, shade, light, photo=(ground != "段彩"))
+    ter = Terrain(mosaic, colors, base=base, photo_ground=(ground != "段彩"))
+    ter.light_key = light.key
     ter.value_range = vr
     ter.ground = ground
     ter.radius = radius_m
@@ -183,7 +204,7 @@ def _sample(ter, level, X, Y, bilinear):
     return h, col
 
 
-def render_view(terrain, cam, width, height, steps=None, near=None, with_depth=False):
+def render_view(terrain, cam, width, height, steps=None, near=None, with_depth=False, light=None):
     """カメラから見た景色を RGB(高さ×幅×3, uint8) で返す。
     near に細かい地形のリストを渡すと、視点の近くはそれで描く。
     with_depth=True なら、山名の表示に使う奥行きの情報も一緒に返す。"""
@@ -256,16 +277,30 @@ def render_view(terrain, cam, width, height, steps=None, near=None, with_depth=F
     B = np.cumsum(A[::-1], axis=0)[::-1]          # B[r] = k>=r の数
     first = B[1:H + 1]                             # 行 r を描く奥行きの番号(D なら空)
 
+    light = light or sun.FIXED
+    sky_top, sky_hor, haze = sun.sky_colors(light)
+
     # 霞
     if cam.haze:
         fog = 1 - np.exp(-z / (far * 0.55))
-        colors = colors * (1 - fog)[:, None, None] + HAZE * fog[:, None, None]
+        colors = colors * (1 - fog)[:, None, None] + haze.astype(np.float32) * fog[:, None, None]
 
     # 空
     rows = np.arange(H, dtype=np.float32)[:, None]
     sky_t = np.clip((horizon - rows) / max(H * 0.6, 1), 0, 1)
-    sky = SKY_HORIZON + (SKY_TOP - SKY_HORIZON) * sky_t[..., None]
+    sky = sky_hor + (sky_top - sky_hor) * sky_t[..., None]
     sky = np.broadcast_to(sky, (H, W, 3))
+    if light.sun and light.alt > -3:
+        # 太陽とそのまわりの明るさ(地形に隠れる所は描かない)
+        col_az = cam.yaw + np.degrees(np.arctan(t))                       # 各列の方位
+        row_el = np.degrees(np.arctan((horizon - np.arange(H)) / focal))  # 各行の高さ
+        daz = ((col_az[None, :] - light.az + 180) % 360 - 180) * np.cos(np.radians(row_el))[:, None]
+        d = np.sqrt(daz ** 2 + (row_el[:, None] - light.alt) ** 2)       # 太陽からの角度
+        low = float(np.clip(1 - light.alt / 25, 0.2, 1))
+        glow = (np.exp(-d / 9.0) * 0.45 * low + np.exp(-d / 2.0) * 0.5)[..., None]
+        glow_col = np.array([255, 200, 140.]) if light.alt < 10 else np.array([255, 245, 220.])
+        sky = sky * (1 - glow) + glow_col * glow
+        sky = np.where((d < 0.6)[..., None], np.array([255, 250, 225.]), sky)
 
     is_sky = first >= D
     idx = np.minimum(first, D - 1)
@@ -633,6 +668,7 @@ class BirdWindow(QWidget):
     _terrain_ready = Signal(int, object)
     _near_ready = Signal(int, object)
     _frame_ready = Signal(int, object)
+    _light_ready = Signal(int, object)
     _peaks_ready = Signal(int, object)
 
     FOVS = [30, 45, 60, 75, 90]
@@ -711,6 +747,40 @@ class BirdWindow(QWidget):
         row.addStretch(1)
         row.addWidget(self.invert_box)
         row.addWidget(save)
+        # ---------- 光(太陽) ----------
+        from PySide6.QtCore import QDate
+        from PySide6.QtWidgets import QDateEdit
+        self.light = sun.FIXED
+        self.light_gen = 0
+        self._light_ready.connect(self._apply_light, Qt.QueuedConnection)
+        self.light_box = QComboBox()
+        self.light_box.addItems(["北西から（固定）", "太陽（日時）"])
+        self.date_edit = QDateEdit(QDate.currentDate())
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy/MM/dd")
+        self.time_slider = QSlider(Qt.Horizontal)
+        self.time_slider.setRange(0, 24 * 6 - 1)          # 10分きざみ
+        from datetime import datetime as _dt
+        now = _dt.now(sun.JST)
+        self.time_slider.setValue((now.hour * 60 + now.minute) // 10)
+        self.time_slider.setFixedWidth(220)
+        self.time_label = QLabel()
+        self.time_label.setMinimumWidth(42)
+        rise_btn = QPushButton("日の出")
+        set_btn = QPushButton("日の入り")
+        rise_btn.clicked.connect(lambda: self._jump_sun(True))
+        set_btn.clicked.connect(lambda: self._jump_sun(False))
+        self.sun_label = QLabel()
+        self.sun_widgets = [self.date_edit, self.time_slider, self.time_label, rise_btn, set_btn]
+        self.light_timer = QTimer(self, singleShot=True, interval=180)
+        self.light_timer.timeout.connect(self.relight)
+        self.light_box.currentIndexChanged.connect(self._light_changed)
+        self.date_edit.dateChanged.connect(self._light_changed)
+        self.time_slider.valueChanged.connect(self._light_changed)
+        row2 = QHBoxLayout()
+        for w in [QLabel("光"), self.light_box] + self.sun_widgets + [self.sun_label]:
+            row2.addWidget(w)
+        row2.addStretch(1)
         help_ = QLabel("ドラッグ：景色をつかんで向きを変える　右ドラッグ：景色をつかんで移動　ホイール：前進・後退（Shift+ホイール：上昇・下降）"
                        "　W/A/S/D：移動　Q/E：上昇・下降　矢印：向き")
         help_.setStyleSheet("color: #666;")
@@ -718,10 +788,12 @@ class BirdWindow(QWidget):
         lay.setContentsMargins(6, 6, 6, 6)
         lay.addWidget(self.canvas, 1)
         lay.addLayout(row)
+        lay.addLayout(row2)
         lay.addWidget(self.info)
         lay.addWidget(help_)
 
         self._set_controls()
+        self._update_light(apply=False)
         self.fov_box.currentIndexChanged.connect(self._controls_changed)
         self.ex_box.currentIndexChanged.connect(self._controls_changed)
         self.dist_box.currentIndexChanged.connect(self._controls_changed)
@@ -771,6 +843,66 @@ class BirdWindow(QWidget):
         self.ensure_near()
         self.changed(full=True)
 
+    # ---------- 光(太陽) ----------
+    def _selected_datetime(self):
+        from datetime import datetime as _dt
+        d = self.date_edit.date()
+        m = self.time_slider.value() * 10
+        return _dt(d.year(), d.month(), d.day(), m // 60, m % 60, tzinfo=sun.JST)
+
+    def _update_light(self, apply=True):
+        on = self.light_box.currentIndex() == 1
+        for w in self.sun_widgets:
+            w.setVisible(on)
+        dt = self._selected_datetime()
+        self.time_label.setText(dt.strftime("%H:%M"))
+        if on:
+            az, alt = sun.sun_position(dt, self.cam.lat, self.cam.lon)
+            self.light = sun.Light(az, alt, sun=True)
+        else:
+            self.light = sun.FIXED
+        self.sun_label.setText(sun.describe(self.light))
+        if apply:
+            self.light_timer.start()
+
+    def _light_changed(self, *_):
+        self._update_light()
+
+    def _jump_sun(self, rise):
+        """その日・その場所の日の出(日の入り)の少しあと(前)に時刻を合わせる"""
+        r, s_ = sun.sunrise_sunset(self._selected_datetime().date(), self.cam.lat, self.cam.lon)
+        t = r if rise else s_
+        if t is None:
+            return
+        minutes = t.hour * 60 + t.minute + (10 if rise else -10)
+        self.time_slider.setValue(max(0, min(24 * 6 - 1, round(minutes / 10))))
+
+    def relight(self):
+        """地形を作り直さずに、光だけ当て直す(裏で計算)"""
+        if self.terrain is None or self.terrain.base is None:
+            return
+        self.light_gen += 1
+        gen = self.light_gen
+        light = self.light
+        ters = [self.terrain] + list(self.near)
+
+        def job():
+            try:
+                self._light_ready.emit(gen, [(t, t.lit_levels(light)) for t in ters] + [light])
+            except Exception as e:
+                self._light_ready.emit(gen, e)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _apply_light(self, gen, result):
+        if gen != self.light_gen or isinstance(result, Exception):
+            return
+        light = result[-1]
+        for ter, levels in result[:-1]:
+            ter.levels = levels
+            ter.light_key = light.key
+        self.redraw(full=True)
+
     def _invert_changed(self, on):
         self.invert_drag = on
         self.settings.setValue("bird_invert_drag", on)
@@ -803,6 +935,8 @@ class BirdWindow(QWidget):
         self.ensure_terrain()
         self.ensure_near()
         self.ensure_peaks()
+        if self.light.sun:
+            self._update_light(apply=False)    # 場所が変わると太陽の位置もわずかに変わる(当て直しは大きく動いたときの作り直しで)
         self.changed()
 
     def climb(self, factor):
@@ -844,6 +978,7 @@ class BirdWindow(QWidget):
         lon, lat, radius = c.lon, c.lat, need * 1.4
         tiles, ua = self.tiles, self.online_ua
         ground = self.ground
+        light = self.light
         self._ground_dirty = False
         if t is None:
             self.canvas.message = ("地形データを準備しています…（標高タイルを取得中）" if self.online_ua
@@ -854,7 +989,7 @@ class BirdWindow(QWidget):
             try:
                 cell = 2 * radius / math.sqrt(6_000_000)
                 ter = build_terrain(gather_tiles(tiles, lon, lat, radius, cell, ua), lon, lat, radius,
-                                    ground=ground, ua=ua)
+                                    ground=ground, ua=ua, light=light)
                 ter.radius = radius
                 self._terrain_ready.emit(gen, ter)
             except Exception as e:
@@ -880,6 +1015,8 @@ class BirdWindow(QWidget):
             self.ensure_near()
             self.canvas.message = ""
             self.redraw(full=True)
+            if result.light_key != self.light.key:
+                self.relight()
         if getattr(self, "_rebuild_again", False):
             self.ensure_terrain()
 
@@ -905,6 +1042,7 @@ class BirdWindow(QWidget):
         tiles, vr, coarse_r = self.tiles, self.terrain.value_range, self.terrain.radius
         ua = self.online_ua
         ground = self.terrain.ground
+        light = self.light
 
         def job():
             try:
@@ -913,7 +1051,7 @@ class BirdWindow(QWidget):
                 for r in reversed(radii):           # 広い段から作って、できた段から使う
                     src = gather_tiles(tiles, lon, lat, r, 2 * r / math.sqrt(FINE_CELLS), ua)
                     fines.append(build_terrain(src, lon, lat, r, max_cells=FINE_CELLS, value_range=vr,
-                                               ground=ground, ua=ua))
+                                               ground=ground, ua=ua, light=light))
                     self._near_ready.emit(gen, (list(fines), len(fines) == len(radii)))
                 if not radii:
                     self._near_ready.emit(gen, ([], True))
@@ -931,6 +1069,8 @@ class BirdWindow(QWidget):
             fines, finished = result
             self.near = fines
             self.redraw(full=True)
+            if any(f.light_key != self.light.key for f in fines):
+                self.relight()
             if finished:
                 self.near_building = False
         if not self.near_building and self._near_again:
@@ -958,17 +1098,18 @@ class BirdWindow(QWidget):
         peaks = self.all_peaks() if self.peak_box.isChecked() else []
         if not full:
             img, info = render_view(self.terrain, self.cam, max(64, w // 2), max(36, h // 2),
-                                    steps=420, near=self.near, with_depth=True)
+                                    steps=420, near=self.near, with_depth=True, light=self.light)
             self.canvas.image = _to_qimage(img)
             self.canvas.labels = peak_labels(self.terrain, self.cam, peaks, info, self.near)
             self.canvas.update()
             return
         import copy
-        ter, cam, near = self.terrain, copy.copy(self.cam), list(self.near)
+        ter, cam, near, light = self.terrain, copy.copy(self.cam), list(self.near), self.light
 
         def job():
             try:
-                img, info = render_view(ter, cam, max(64, w), max(36, h), near=near, with_depth=True)
+                img, info = render_view(ter, cam, max(64, w), max(36, h), near=near, with_depth=True,
+                                        light=light)
                 self._frame_ready.emit(gen, (img, peak_labels(ter, cam, peaks, info, near)))
             except Exception as e:
                 self._frame_ready.emit(gen, e)
