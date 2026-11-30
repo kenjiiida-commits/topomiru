@@ -229,31 +229,35 @@ def _iter_sources(files, report, done_before=0.0, total=1.0):
 
 # ---------- 読み込み済みデータの保存(2回目から速く開くため) ----------
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "topomiru", "dem")
-CACHE_VERSION = 1
+CACHE_VERSION = 2        # 2: 標高を .npy に分けて、必要な分だけ読む(メモリ節約)
 CACHE_KEEP = 3          # 保存しておく数(古いものから消す)
+_PARTS = (".meta.npz", ".elev.npy", ".kind.npy")
 
 
 def _cache_file(path):
+    """保存データの名前(拡張子なし)"""
     import hashlib
     st = os.stat(path)
     ap = os.path.abspath(path)
     key = f"{CACHE_VERSION}|{ap}|{st.st_size}|{st.st_mtime_ns}"
     # 前半はファイルの場所、後半は中身の版。同じファイルの古い保存は消せるように分けておく
     return os.path.join(CACHE_DIR, hashlib.sha1(ap.encode()).hexdigest()[:16] + "-"
-                        + hashlib.sha1(key.encode()).hexdigest()[:16] + ".npz")
+                        + hashlib.sha1(key.encode()).hexdigest()[:16])
 
 
 def load_cache(path):
-    """保存済みならタイルのリストを返す。なければ None"""
+    """保存済みならタイルのリストを返す。なければ None。
+    標高はファイルから必要な分だけ読む形(メモリマップ)なので、大きなデータでもメモリを使いにくい"""
     try:
-        cf = _cache_file(path)
-        if not os.path.exists(cf):
+        base = _cache_file(path)
+        if not all(os.path.exists(base + p) for p in _PARTS):
             return None
-        with np.load(cf, allow_pickle=False) as z:
+        with np.load(base + ".meta.npz", allow_pickle=False) as z:
             meta, shapes = z["meta"], z["shapes"]
             names, types = z["names"], z["types"]
-            elev, kind = z["elev"], z["kind"]
-        os.utime(cf)                      # 最近使った印
+        elev = np.load(base + ".elev.npy", mmap_mode="r")
+        kind = np.load(base + ".kind.npy", mmap_mode="r")
+        os.utime(base + ".meta.npz")          # 最近使った印
         tiles, pos = [], 0
         for i in range(len(meta)):
             ny, nx = (int(v) for v in shapes[i])
@@ -269,30 +273,57 @@ def load_cache(path):
         return None
 
 
+def _groups():
+    """保存データを名前ごとにまとめる {名前: [ファイル...]}"""
+    out = {}
+    if os.path.isdir(CACHE_DIR):
+        for f in os.listdir(CACHE_DIR):
+            stem = f.split(".", 1)[0]
+            out.setdefault(stem, []).append(os.path.join(CACHE_DIR, f))
+    return out
+
+
 def save_cache(path, tiles):
-    """読み込んだタイルを保存する。失敗しても気にしない"""
+    """読み込んだタイルを保存する。成功したら True"""
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        cf = _cache_file(path)
-        tmp = cf + ".tmp.npz"
-        np.savez(tmp,
+        base = _cache_file(path)
+        total = sum(t.elev.size for t in tiles)
+        np.savez(base + ".meta.tmp.npz",
                  meta=np.array([[t.lat_s, t.lon_w, t.lat_n, t.lon_e] for t in tiles], dtype=np.float64),
                  shapes=np.array([t.elev.shape for t in tiles], dtype=np.int64),
                  names=np.array([t.name for t in tiles]),
-                 types=np.array([t.dem_type for t in tiles]),
-                 elev=np.concatenate([t.elev.ravel() for t in tiles]),
-                 kind=np.concatenate([t.kind.ravel() for t in tiles]))
-        os.replace(tmp, cf)
-        prefix = os.path.basename(cf).split("-")[0]
-        for f in os.listdir(CACHE_DIR):          # 同じファイルの古い保存を消す
-            if f.startswith(prefix + "-") and os.path.join(CACHE_DIR, f) != cf:
-                os.remove(os.path.join(CACHE_DIR, f))
-        olds = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith(".npz")),
-                      key=os.path.getmtime, reverse=True)
-        for f in olds[CACHE_KEEP:]:
-            os.remove(f)
+                 types=np.array([t.dem_type for t in tiles]))
+        # 大きな配列を一度に作らないよう、ファイルに直接少しずつ書く
+        e = np.lib.format.open_memmap(base + ".elev.tmp.npy", mode="w+", dtype=np.float32, shape=(total,))
+        k = np.lib.format.open_memmap(base + ".kind.tmp.npy", mode="w+", dtype=np.int8, shape=(total,))
+        pos = 0
+        for t in tiles:
+            n = t.elev.size
+            e[pos:pos + n] = t.elev.ravel()
+            k[pos:pos + n] = t.kind.ravel()
+            pos += n
+        e.flush(); k.flush()
+        del e, k
+        for part in _PARTS:                       # 書き終えてから本来の名前にする
+            name, ext = part.rsplit(".", 1)
+            os.replace(f"{base}{name}.tmp.{ext}", base + part)
+        stem = os.path.basename(base)
+        prefix = stem.split("-")[0]
+        groups = _groups()
+        for g, files in groups.items():          # 同じファイルの古い保存・古い形式を消す
+            if (g.startswith(prefix + "-") and g != stem) or any(f.endswith(".npz") and ".meta." not in f
+                                                                 for f in files):
+                for f in files:
+                    os.remove(f)
+        groups = _groups()
+        order = sorted(groups, key=lambda g: max(os.path.getmtime(f) for f in groups[g]), reverse=True)
+        for g in order[CACHE_KEEP:]:
+            for f in groups[g]:
+                os.remove(f)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def cache_size():
@@ -393,7 +424,12 @@ def load_paths(paths, progress=None, cancelled=None, use_cache=True):
             if src.lower().endswith(".zip") and ts:
                 if progress:
                     progress(1.0, f"次から速く開けるように保存しています … {os.path.basename(src)}")
-                save_cache(src, ts)
+                if save_cache(src, ts):
+                    # 読んだばかりの標高を、保存データ(必要な分だけ読む形)に入れ替えてメモリを空ける
+                    cached = load_cache(src)
+                    if cached is not None and len(cached) == len(ts):
+                        ids = {id(t) for t in ts}
+                        tiles[:] = [t for t in tiles if id(t) not in ids] + cached
     if progress:
         progress(1.0, f"{len(tiles)} 件読み込みました")
     return tiles, errors

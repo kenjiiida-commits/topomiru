@@ -36,17 +36,54 @@ class Profile:
         e = self.elev
         i_max = int(np.nanargmax(e))
         i_min = int(np.nanargmin(e))
-        d = np.diff(e)
-        d = d[np.isfinite(d)]
+        up, down = climb(self.dist, e)
         first = e[v][0]
         last = e[v][-1]
         return {
             "total": self.total,
             "max": float(e[i_max]), "max_at": float(self.dist[i_max]),
             "min": float(e[i_min]), "min_at": float(self.dist[i_min]),
-            "up": float(d[d > 0].sum()), "down": float(-d[d < 0].sum()),
+            "up": up, "down": down,
             "start": float(first), "end": float(last),
         }
+
+
+SMOOTH_M = 20.0       # この距離の範囲で標高をならす
+THRESHOLD_M = 1.0     # これより小さな上り下りは数えない
+
+
+def climb(dist, elev, smooth_m=SMOOTH_M, threshold=THRESHOLD_M):
+    """累積標高(上り・下り)。細かい凸凹(データの細かさや誤差)まで足し算しないように、
+    距離 smooth_m の範囲でならしてから、threshold より小さな上下を無視して数える。
+    データのない所で区切って、区間ごとに数える。"""
+    up = down = 0.0
+    valid = np.isfinite(elev)
+    n = len(elev)
+    i = 0
+    while i < n:
+        if not valid[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and valid[j]:
+            j += 1
+        d, e = dist[i:j], elev[i:j].astype(np.float64)
+        if len(e) >= 2:
+            step = max(float(np.median(np.diff(d))), 1e-6)
+            k = max(1, int(round(smooth_m / step)))
+            if k > 1 and len(e) > k:
+                pad = np.pad(e, (k // 2, k - 1 - k // 2), mode="edge")
+                e = np.convolve(pad, np.ones(k) / k, mode="valid")
+            ref = e[0]                      # ここから threshold 以上動いたら数える
+            for x in e[1:]:
+                if x - ref >= threshold:
+                    up += x - ref
+                    ref = x
+                elif ref - x >= threshold:
+                    down += ref - x
+                    ref = x
+        i = j
+    return float(up), float(down)
 
 
 def haversine(lon1, lat1, lon2, lat2):
@@ -301,7 +338,7 @@ def stats_text(profile):
     if not s:
         return "断面図"
     return (f"総距離 {format_dist(s['total'])}　｜　最高 {s['max']:,.1f} m　最低 {s['min']:,.1f} m　"
-            f"標高差 {s['max'] - s['min']:,.1f} m　｜　累積標高 上り {s['up']:,.0f} m・下り {s['down']:,.0f} m")
+            f"標高差 {s['max'] - s['min']:,.1f} m　｜　累積標高 上り {s['up']:,.0f} m・下り {s['down']:,.0f} m（ならし後）")
 
 
 def write_csv(profile, path):

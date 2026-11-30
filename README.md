@@ -3,6 +3,8 @@
 国土地理院の標高データで地形を眺める、Ubuntu 用の地図ソフトです。
 段彩図・陰影起伏図の地図、断面図（高低グラフ）、山名つきの 3D 鳥瞰図を表示できます。
 
+![富士山のまわりの地図（段彩＋陰影、山名）](docs/screenshot-map-fuji.png)
+
 ![富士山の鳥瞰図](docs/screenshot-bird-fuji.png)
 
 > 個人が趣味で作っているソフトです。国土地理院・OpenStreetMap・カシミール3D とは関係ありません。
@@ -21,7 +23,7 @@
 
 **断面図**（P キー）
 - 地図をクリックして折れ線を引くと高低グラフ
-- 総距離・最高/最低・標高差・累積標高。グラフと地図の位置が連動
+- 総距離・最高/最低・標高差・累積標高（細かい凸凹はならしてから数える）。グラフと地図の位置が連動
 - 画像・CSV で保存
 
 **3D 鳥瞰図**（B キー）
@@ -42,7 +44,7 @@ Ubuntu 26.04 LTS（24.04 でも動く見込み）で動きます。
 
    ```bash
    cd ~/ダウンロード
-   sudo apt install ./topomiru_0.9.0_all.deb
+   sudo apt install ./topomiru_0.9.1_all.deb
    ```
 
    必要な部品（PySide6・numpy）は Ubuntu の公式パッケージから自動で入ります。
@@ -85,7 +87,8 @@ sh build_deb.sh          # build/ に DEB ファイルができる
 
 | ファイル | 役割 |
 |---|---|
-| `main.py` | 画面（地図・メニュー・断面図の操作など） |
+| `main.py` | メインの画面（メニュー・読み込み・断面図や鳥瞰図の操作など） |
+| `mapview.py` | 地図の表示（背景地図・標高図・線・山名・縮尺） |
 | `dem_reader.py` | 基盤地図情報（XML/zip）の読み込み、タイルのつなぎ合わせ |
 | `demtiles.py` | 地理院の標高タイルの取得 |
 | `render.py` | 段彩図・陰影起伏図 |
@@ -95,6 +98,15 @@ sh build_deb.sh          # build/ に DEB ファイルができる
 | `peaks.py` | 山名（OpenStreetMap） |
 | `photo.py` | 鳥瞰図の地面の写真・地図 |
 | `sun.py` | 太陽の位置と光・空の色 |
+
+## 試験
+
+```bash
+sudo apt install python3-pil
+sh tests/run_tests.sh
+```
+
+ネットにはつながず、本物と同じ形式でデータを返す試験用サーバー（`tests/fake_server.py`）と、架空の地形の試験用データを使います。
 
 ## ライセンス
 
