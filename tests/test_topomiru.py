@@ -183,6 +183,38 @@ class TestWindow(unittest.TestCase):
         wait_bird(bw)
         self.assertEqual(bw.terrain.ground, "写真")
 
+    def test_sky_opens_soramado(self):
+        """「夜空」：クリックした地点と山名を、そらみ窓に渡して開く"""
+        import json
+        import stat
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        fake = os.path.join(tmp, "soramado")
+        got = os.path.join(tmp, "args.txt")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{got}"\n')
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = tmp + os.pathsep + old
+        try:
+            self.w.sky_action.setChecked(True)
+            self.assertTrue(self.w.view.sky_mode)
+            self.w.view.sky_point.emit(135.05, 34.70)
+            self.assertFalse(self.w.view.sky_mode)
+            t = time.time()
+            while not os.path.exists(got) and time.time() - t < 30:
+                wait(0.1)
+            wait(0.3)
+            with open(got, encoding="utf-8") as f:
+                args = f.read().split("\n")
+        finally:
+            os.environ["PATH"] = old
+        self.assertEqual(args[:4], ["--lat", "34.700000", "--lon", "135.050000"])
+        self.assertIn("--peaks", args)
+        with open(args[args.index("--peaks") + 1], encoding="utf-8") as f:
+            d = json.load(f)
+        self.assertTrue(all({"name", "lat", "lon"} <= set(p) for p in d["peaks"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

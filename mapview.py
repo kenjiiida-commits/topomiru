@@ -68,6 +68,7 @@ class MapView(QGraphicsView):
     section_point = Signal(float, float)   # 断面図の点が打たれた (経度, 緯度)
     section_finish = Signal()
     bird_point = Signal(float, float)      # 鳥瞰図の視点・方向がクリックされた
+    sky_point = Signal(float, float)       # 「ここから夜空を見る」の地点がクリックされた
 
     MIN_SCALE = 2.0 ** (3 - tiles.Z_REF)    # ズームレベル3くらいまで引ける
     MAX_SCALE = 2.0 ** (21 - tiles.Z_REF)   # ズームレベル21くらいまで寄れる
@@ -102,6 +103,7 @@ class MapView(QGraphicsView):
         self.bird_mode = False
         self.bird_points = []           # 視点を選んでいる途中の点
         self.bird_camera = None         # 開いている鳥瞰図のカメラ
+        self.sky_mode = False           # 「夜空」：クリックした地点から、そらみ窓で空を見る
         self.peaks = []                 # 山頂 [{name, lat, lon, ele}]
         self.show_peaks = True
         self.online_dem = False         # 標高タイルを使っているか(出典表示用)
@@ -231,7 +233,7 @@ class MapView(QGraphicsView):
 
     @property
     def picking(self):
-        return self.section_mode or self.bird_mode
+        return self.section_mode or self.bird_mode or self.sky_mode
 
     def set_bird_mode(self, on):
         self.bird_mode = on
@@ -240,6 +242,23 @@ class MapView(QGraphicsView):
         self.viewport().setCursor(Qt.CrossCursor if on else Qt.OpenHandCursor)
         self.section_preview = None
         self.viewport().update()
+
+    def set_sky_mode(self, on):
+        self.sky_mode = on
+        self.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
+        self.viewport().setCursor(Qt.CrossCursor if on else Qt.OpenHandCursor)
+        self.viewport().update()
+
+    def contextMenuEvent(self, event):
+        """右クリック：その地点から、そらみ窓で夜空を見る。"""
+        if self.picking:
+            return
+        from PySide6.QtWidgets import QMenu
+        lon, lat = self._lonlat(QPointF(event.pos()))
+        menu = QMenu(self)
+        a = menu.addAction("ここから夜空を見る（そらみ窓）")
+        if menu.exec(event.globalPos()) is a:
+            self.sky_point.emit(lon, lat)
 
     def mousePressEvent(self, event):
         if not self.picking:
@@ -256,7 +275,8 @@ class MapView(QGraphicsView):
             return super().mouseReleaseEvent(event)
         if event.button() == Qt.LeftButton and self._press is not None:
             if not self._panning and not self._skip_release:
-                sig = self.section_point if self.section_mode else self.bird_point
+                sig = (self.section_point if self.section_mode else
+                       self.sky_point if self.sky_mode else self.bird_point)
                 sig.emit(*self._lonlat(event.position()))
             self._press = None
             self._skip_release = False

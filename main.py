@@ -25,8 +25,8 @@ import demtiles
 import tiles
 
 APP_NAME = "TOPOMIRU"
-APP_VERSION = "0.9.1"   # 新しい版を出すときはここを書き換える
-APP_DATE = "2026-11-30"
+APP_VERSION = "0.10.0"   # 新しい版を出すときはここを書き換える
+APP_DATE = "2026-12-05"
 
 APP_AUTHOR = "飯田顕治"
 APP_LICENSE = "MIT License"
@@ -51,6 +51,7 @@ def _homepage():
 
 # 版ごとの変更点(新しいものを上に書く)
 HISTORY = [
+    ("0.10.0", "「夜空」：地図でクリックした地点から見た夜空を、そらみ窓で開く（地平線の山に名前が出る）。地図の右クリックからも"),
     ("0.9.1", "累積標高をならしてから数える（1mメッシュで大きく出すぎない）。大きなzipのメモリを大幅に減らす。プログラムの整理（地図表示を分割）と試験の追加"),
     ("0.9.0", "鳥瞰図に太陽の光：日付と時刻から太陽の位置を計算して陰影・光の色・空の色を変える。日の出・日の入りボタン、太陽の描画"),
     ("0.8.4", "zipを開いたとき、データのない所（5mメッシュの空白など）を標高タイルの10mで自動的に埋める。残った「データなし」は透明にして背景地図を見せる"),
@@ -74,6 +75,12 @@ HISTORY = [
     ("0.1.0", "最初の版。標高データの段彩図・陰影図表示、DEBファイル化"),
 ]
 
+def soramado_cmd():
+    """宇宙シミュレーター「そらみ窓」の起動コマンド。入っていなければ None。"""
+    import shutil
+    return shutil.which("soramado")
+
+
 from mapview import JAPAN, LegendWidget, MapView, format_dms, make_dem_image, to_qimage
 
 
@@ -81,6 +88,7 @@ class MainWindow(QMainWindow):
     _detail_ready = Signal(int, object)     # 裏で作った詳細表示の絵が届いた
     _peaks_ready = Signal(int, object)      # 山名データが届いた
     _cell_ready = Signal(object, object)    # 地図を動かして取った区画の山名が届いた
+    _sky_ready = Signal(object, object)     # 「ここから夜空を見る」の山名がそろった ((経度, 緯度), 山頂 or 例外)
 
     def __init__(self):
         super().__init__()
@@ -101,6 +109,7 @@ class MainWindow(QMainWindow):
         self.peaks = []
         self.peaks_gen = 0
         self._peaks_ready.connect(self._apply_peaks, Qt.QueuedConnection)
+        self._sky_ready.connect(self._launch_soramado, Qt.QueuedConnection)
         self.peak_store = {}            # これまでに取った山名(重複なし)
         self.peak_cells_done = set()    # 取得済みの区画
         self.peak_cells_busy = set()    # 取得中の区画
@@ -214,6 +223,12 @@ class MainWindow(QMainWindow):
         self.bird_action.setToolTip("地図上で視点をクリックし、次に見たい方向をクリックすると3Dの景色を表示します（B）")
         self.bird_action.toggled.connect(self.toggle_bird)
         tb.addAction(self.bird_action)
+        self.sky_action = QAction("夜空", self, checkable=True)
+        self.sky_action.setShortcut("S")
+        self.sky_action.setToolTip("地図上の地点をクリックすると、その場所から見た夜空を「そらみ窓」で開きます（S）\n"
+                                   "地平線の山には名前が出ます。地図の右クリックからも使えます")
+        self.sky_action.toggled.connect(self.toggle_sky)
+        tb.addAction(self.sky_action)
         a = tb.addAction("ネットから標高", self.fetch_online_view)
         a.setToolTip("今見えている範囲の標高を、地理院の標高タイルから取得して表示します（N）")
         a.setShortcut("N")
@@ -481,6 +496,7 @@ class MainWindow(QMainWindow):
         self.view.section_point.connect(self.add_section_point)
         self.view.section_finish.connect(self.finish_section)
         self.view.bird_point.connect(self.add_bird_point)
+        self.view.sky_point.connect(self.open_sky)
         self.view.mouse_moved.connect(self._map_hover)
 
     # ---------- 山名 ----------
@@ -577,10 +593,76 @@ class MainWindow(QMainWindow):
                 self.bird_action.setChecked(False)
                 return
             self.section_action.setChecked(False)
+            self.sky_action.setChecked(False)
             self.statusBar().showMessage("鳥瞰図：まず視点をクリック、次に見たい方向をクリックしてください（Esc で取り消し）")
         else:
             self.statusBar().clearMessage()
         self.view.set_bird_mode(on)
+
+    # ---------- そらみ窓で夜空を見る ----------
+    SKY_RADIUS = (0.85, 0.7)   # 山名を集める範囲（経度, 緯度 ±度。約75km）
+
+    def toggle_sky(self, on):
+        if on:
+            self.section_action.setChecked(False)
+            self.bird_action.setChecked(False)
+            if not soramado_cmd():
+                QMessageBox.information(self, APP_NAME, "「そらみ窓」が入っていません。\n"
+                                        "https://github.com/kenjiiida-commits/soramado から入れてください。")
+                self.sky_action.setChecked(False)
+                return
+            self.statusBar().showMessage("夜空：空を見たい地点をクリックしてください（Esc で取り消し）")
+        else:
+            self.statusBar().clearMessage()
+        self.view.set_sky_mode(on)
+
+    def open_sky(self, lon, lat):
+        """その地点のまわりの山名を集めてから、そらみ窓を開く。"""
+        self.sky_action.setChecked(False)
+        if not soramado_cmd():
+            QMessageBox.information(self, APP_NAME, "「そらみ窓」が入っていません。")
+            return
+        self.statusBar().showMessage("そらみ窓：まわりの山の名前を集めています…")
+        dx, dy = self.SKY_RADIUS
+        bbox = (lon - dx, lat - dy, lon + dx, lat + dy)
+        ua = f"{APP_NAME}/{APP_VERSION}"
+
+        def job():
+            try:
+                self._sky_ready.emit((lon, lat), peakdata.in_bbox(peakdata.fetch_peaks(bbox, ua), bbox))
+            except Exception as ex:
+                self._sky_ready.emit((lon, lat), ex)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _launch_soramado(self, where, result):
+        from PySide6.QtCore import QProcess
+        lon, lat = where
+        args = ["--lat", f"{lat:.6f}", "--lon", f"{lon:.6f}"]
+        note = ""
+        if isinstance(result, Exception):
+            note = "（山の名前は取得できなかったので、出しません）"
+        else:
+            # いちばん近い山頂が 1km 以内なら、その山の名前を場所の名前にする
+            near = min(result, key=lambda p: (p["lat"] - lat) ** 2 + ((p["lon"] - lon) * 0.82) ** 2, default=None)
+            if near and ((near["lat"] - lat) ** 2 + ((near["lon"] - lon) * 0.82) ** 2) ** 0.5 * 111 < 1.0:
+                args += ["--place", f"{near['name']}の山頂付近"]
+            path = os.path.join(os.path.expanduser("~"), ".cache", "topomiru", "soramado_peaks.json")
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump({"from": f"{APP_NAME} {APP_VERSION}", "credit": peakdata.CREDIT,
+                               "peaks": [{"name": p["name"], "lat": p["lat"], "lon": p["lon"], "ele": p.get("ele")}
+                                         for p in result]}, f, ensure_ascii=False)
+                args += ["--peaks", path]
+            except OSError:
+                note = "（山の名前を書き出せなかったので、出しません）"
+        cmd = soramado_cmd()
+        if cmd and QProcess.startDetached(cmd, args):
+            self.statusBar().showMessage("そらみ窓を開きました" + note, 8000)
+        else:
+            self.statusBar().clearMessage()
+            QMessageBox.warning(self, APP_NAME, "そらみ窓を起動できませんでした。")
 
     def add_bird_point(self, lon, lat):
         pts = self.view.bird_points
@@ -647,6 +729,7 @@ class MainWindow(QMainWindow):
 
     def toggle_section(self, on):
         if on:
+            self.sky_action.setChecked(False)
             if not self.dem_tiles:
                 QMessageBox.information(self, APP_NAME, "先に標高データを開いてください。")
                 self.section_action.setChecked(False)
@@ -693,6 +776,8 @@ class MainWindow(QMainWindow):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape and self.view.bird_mode:
             self.bird_action.setChecked(False)
+        elif e.key() == Qt.Key_Escape and self.view.sky_mode:
+            self.sky_action.setChecked(False)
         elif e.key() == Qt.Key_Escape and self.view.section_mode:
             self.clear_section()
         elif e.key() in (Qt.Key_Backspace, Qt.Key_Delete) and self.view.section_mode \
